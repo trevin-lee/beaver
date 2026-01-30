@@ -1,0 +1,56 @@
+# Example weaver-compatible data configuration
+# This file defines how to load and preprocess HEP data
+
+treename: Events
+
+selection: >
+  jet_pt > 200 && jet_pt < 2500 && abs(jet_eta) < 2.0
+
+new_variables:
+  pfcand_ptrel: pfcand_pt / jet_pt
+  pfcand_erel: pfcand_e / jet_e
+  pfcand_etarel: pfcand_eta - jet_eta
+  pfcand_phirel: pfcand_phi - jet_phi
+
+inputs:
+  pf_features:
+    length: 100
+    pad_mode: constant
+    vars:
+      # [variable, center, scale, min, max, pad_value]
+      - [pfcand_ptrel, 0.0, 1.0, -5, 5, 0]
+      - [pfcand_erel, 0.0, 1.0, -5, 5, 0]
+      - [pfcand_etarel, 0.0, 1.0, -5, 5, 0]
+      - [pfcand_phirel, 0.0, 1.0, -5, 5, 0]
+      - [pfcand_charge, null]
+      - [pfcand_isEl, null]
+      - [pfcand_isMu, null]
+
+  pf_vectors:
+    length: 100
+    vars:
+      - [pfcand_px, null]
+      - [pfcand_py, null]
+      - [pfcand_pz, null]
+      - [pfcand_e, null]
+
+labels:
+  type: simple
+  value:
+    - label_QCD
+    - label_Hbb
+    - label_Hcc
+    - label_Hgg
+    - label_H4q
+    - label_Hqql
+    - label_Zqq
+    - label_Wqq
+    - label_Tbqq
+    - label_Tbl
+
+observers:
+  - jet_pt
+  - jet_eta
+  - jet_phi
+  - jet_mass
+  - jet_nparticles

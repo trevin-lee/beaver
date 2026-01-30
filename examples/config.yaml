@@ -1,0 +1,45 @@
+# Example Beaver configuration
+# All settings are in this single YAML file - no CLI arguments needed
+
+train:
+  epochs: 100
+  batch_size: 512
+  learning_rate: 0.001
+  optimizer: adamw
+  scheduler: cosine
+  warmup_ratio: 0.1
+  mixed_precision: true
+  gradient_clip: 1.0
+  num_workers: 4
+  checkpoint_dir: ./checkpoints
+  save_every: 5
+  log_every: 100
+
+data:
+  # Path to weaver-compatible data config YAML
+  config: ./data_config.yaml
+
+  # Data file paths (supports glob patterns)
+  train_path: "/data/train/*.root"
+  val_path: "/data/val/*.root"
+  test_path: "/data/test/*.root"
+
+model:
+  name: particle_transformer
+  num_classes: 10
+  params:
+    input_dim: 7
+    embed_dims: [128, 512, 128]
+    pair_embed_dims: [64, 64, 64]
+    num_heads: 8
+    num_layers: 8
+    num_cls_layers: 2
+    dropout: 0.1
+
+tracking:
+  backend: clearml
+  project: jet-classification
+  experiment: particle-transformer-v1
+  tags:
+    - transformer
+    - jets
