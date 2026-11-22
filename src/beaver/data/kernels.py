@@ -78,12 +78,14 @@ def get_content_and_offsets(a) -> tuple[np.ndarray, np.ndarray] | None:
 # --------------------------------------------------------------------------- python reference
 
 
-def _transform(x: np.ndarray, p: VarParams) -> np.ndarray:
+def _transform(x: np.ndarray, p: VarParams, keep_inf: bool = False) -> np.ndarray:
     x = x.astype(np.float32, copy=p.center is None)
     if p.center is not None:
         x = np.clip(
             (x - np.float32(p.center)) * np.float32(p.scale), np.float32(p.min), np.float32(p.max)
         )
+    if keep_inf:  # weaver's fused kernel: only NaN -> 0
+        return np.where(np.isnan(x), np.float32(0.0), x)
     return np.nan_to_num(x, nan=0.0, posinf=F32_MAX, neginf=-F32_MAX)
 
 
@@ -94,6 +96,7 @@ def _pad_and_stack_python(
     length: int,
     wrap: bool,
     row_order: np.ndarray | None = None,
+    keep_inf: bool = False,
 ) -> np.ndarray:
     starts, counts = offsets[:-1], np.diff(offsets)
     if row_order is not None:
@@ -110,7 +113,7 @@ def _pad_and_stack_python(
         valid = pos < counts[:, None]
         idx = starts[:, None] + np.minimum(pos, np.maximum(counts - 1, 0)[:, None])
     for vi, (content, p) in enumerate(zip(contents, params, strict=True)):
-        vals = _transform(content, p)
+        vals = _transform(content, p, keep_inf)
         gathered = (
             vals[np.minimum(idx, max(len(vals) - 1, 0))]
             if len(vals)
@@ -132,11 +135,13 @@ def pad_and_stack(
     pad_mode: str = "constant",
     backend: str | None = None,
     row_order: np.ndarray | None = None,
+    keep_inf: bool = False,
 ) -> np.ndarray:
     """Fused kernel over variables sharing ``offsets``; returns (nout, nvars, length) float32.
 
     Output row ``r`` is input row ``row_order[r]`` (all rows in order when ``row_order`` is None),
-    which lets callers shuffle for free while building the batch tensor.
+    which lets callers shuffle for free while building the batch tensor. ``keep_inf`` leaves
+    +-inf untouched (weaver's fused kernel) instead of mapping it to +-float32 max.
     """
     wrap = pad_mode == "wrap"
     offsets = np.ascontiguousarray(offsets, dtype=np.int64)
@@ -155,8 +160,9 @@ def pad_and_stack(
             int(length),
             bool(wrap),
             row_order,
+            bool(keep_inf),
         )
-    return _pad_and_stack_python(contents, offsets, params, length, wrap, row_order)
+    return _pad_and_stack_python(contents, offsets, params, length, wrap, row_order, keep_inf)
 
 
 def pad(a, length: int, value: float = 0.0, backend: str | None = None) -> np.ndarray:

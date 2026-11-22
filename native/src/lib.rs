@@ -55,7 +55,7 @@ mod python {
     /// Returns a C-contiguous float32 array of shape (nout, nvars, length), where
     /// nout = len(row_order) if given else len(offsets) - 1.
     #[pyfunction]
-    #[pyo3(signature = (contents, offsets, centers, scales, mins, maxs, do_center, pad_values, length, wrap, row_order=None))]
+    #[pyo3(signature = (contents, offsets, centers, scales, mins, maxs, do_center, pad_values, length, wrap, row_order=None, keep_inf=false))]
     #[allow(clippy::too_many_arguments)]
     fn pad_and_stack<'py>(
         py: Python<'py>,
@@ -70,6 +70,7 @@ mod python {
         length: usize,
         wrap: bool,
         row_order: Option<PyReadonlyArray1<'py, i64>>,
+        keep_inf: bool,
     ) -> PyResult<Bound<'py, PyArray3<f32>>> {
         let err = |e: numpy::AsSliceError| PyValueError::new_err(e.to_string());
         let slices: Vec<&[f32]> = contents
@@ -103,6 +104,7 @@ mod python {
                 hi: hi[v],
                 do_center: dc[v],
                 pad_value: pv[v],
+                keep_inf,
             })
             .collect();
         let order = match &row_order {

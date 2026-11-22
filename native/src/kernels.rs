@@ -2,7 +2,8 @@
 //!
 //! Semantics (shared with the Python reference in `beaver.data.kernels`):
 //! - if `do_center`: v = clip((x - center) * scale, lo, hi), where NaN stays NaN
-//! - NaN -> 0, +inf -> f32::MAX, -inf -> -f32::MAX
+//! - NaN -> 0, +inf -> f32::MAX, -inf -> -f32::MAX (with `keep_inf`, only NaN -> 0, as in
+//!   weaver's fused kernel)
 //! - "constant": rows truncated/padded to `length` with `pad_value`
 //! - "wrap": rows cycled to fill `length`; empty rows are all zeros
 //! - output row r is input row `row_order[r]` (identity when absent)
@@ -17,6 +18,8 @@ pub struct VarParams {
     pub hi: f32,
     pub do_center: bool,
     pub pad_value: f32,
+    /// leave +-inf untouched (weaver's fused path) instead of mapping it to +-f32::MAX
+    pub keep_inf: bool,
 }
 
 #[inline(always)]
@@ -32,6 +35,8 @@ pub fn transform(x: f32, p: &VarParams) -> f32 {
     }
     if v.is_nan() {
         0.0
+    } else if p.keep_inf {
+        v
     } else if v == f32::INFINITY {
         f32::MAX
     } else if v == f32::NEG_INFINITY {
@@ -170,6 +175,7 @@ mod tests {
             hi: 5.0,
             do_center: center.is_some(),
             pad_value: pad,
+            keep_inf: false,
         }
     }
 
@@ -287,6 +293,13 @@ mod tests {
         assert_eq!(transform(f32::NAN, &q), 0.0);
         assert_eq!(transform(f32::INFINITY, &q), f32::MAX);
         assert_eq!(transform(f32::NEG_INFINITY, &q), -f32::MAX);
+        let k = VarParams {
+            keep_inf: true,
+            ..q
+        };
+        assert_eq!(transform(f32::NAN, &k), 0.0);
+        assert_eq!(transform(f32::INFINITY, &k), f32::INFINITY);
+        assert_eq!(transform(f32::NEG_INFINITY, &k), f32::NEG_INFINITY);
         let c = p(Some(0.0), 1.0, 0.0);
         assert_eq!(transform(f32::NAN, &c), 0.0);
         assert_eq!(transform(f32::INFINITY, &c), 5.0);
