@@ -1,14 +1,19 @@
-# ParticleNet on top tagging, from scratch (paper recipe: Ranger, lr 1e-3, batch 512, 20 epochs).
+# ParticleNet on top tagging, from scratch.
+# Mirrors particle_transformer/train_TopLandscape.sh (ParticleNet): ranger, batch 512, 20 epochs of
+# 2400*512 samples (val 800*512), flat+decay, in-memory with whole-file fetches.
 # Paths are for the NRP model-dev infra-datasets PVC mounted at /data.
 train:
   epochs: 20
   batch_size: 512
-  learning_rate: 0.001
+  learning_rate: 0.01
+  weight_decay: 0.0
+  samples_per_epoch: 1228800
+  samples_per_epoch_val: 409600
   optimizer: ranger
   scheduler: flat+decay
-  precision: bf16
+  precision: fp32
   num_workers: 4
-  fetch_step: 0.05
+  fetch_step: 1.0
   in_memory: true
   best_metric: accuracy
   checkpoint_dir: ./runs/top_pnet
