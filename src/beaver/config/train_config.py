@@ -39,3 +39,7 @@ class TrainConfig(BaseModel):
 
     # Reproducibility
     seed: int | None = Field(default=None, description="Random seed")
+
+    # Distributed training
+    num_gpus: int = Field(default=1, description="Number of GPUs per node")
+    num_nodes: int = Field(default=1, description="Number of nodes for distributed training")
