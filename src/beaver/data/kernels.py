@@ -93,17 +93,22 @@ def _pad_and_stack_python(
     params: list[VarParams],
     length: int,
     wrap: bool,
+    row_order: np.ndarray | None = None,
 ) -> np.ndarray:
-    counts = np.diff(offsets)
+    starts, counts = offsets[:-1], np.diff(offsets)
+    if row_order is not None:
+        if len(row_order) and (row_order.min() < 0 or row_order.max() >= len(counts)):
+            raise ValueError(f"row_order values must be in [0, {len(counts)})")
+        starts, counts = starts[row_order], counts[row_order]
     nrows = len(counts)
     out = np.empty((nrows, len(contents), length), dtype=np.float32)
     pos = np.arange(length, dtype=np.int64)[None, :]
     if wrap:
         valid = np.broadcast_to((counts > 0)[:, None], (nrows, length))
-        idx = offsets[:-1, None] + pos % np.maximum(counts, 1)[:, None]
+        idx = starts[:, None] + pos % np.maximum(counts, 1)[:, None]
     else:
         valid = pos < counts[:, None]
-        idx = offsets[:-1, None] + np.minimum(pos, np.maximum(counts - 1, 0)[:, None])
+        idx = starts[:, None] + np.minimum(pos, np.maximum(counts - 1, 0)[:, None])
     for vi, (content, p) in enumerate(zip(contents, params, strict=True)):
         vals = _transform(content, p)
         gathered = (
@@ -126,10 +131,17 @@ def pad_and_stack(
     length: int,
     pad_mode: str = "constant",
     backend: str | None = None,
+    row_order: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Fused kernel over variables sharing ``offsets``; returns (nrows, nvars, length) float32."""
+    """Fused kernel over variables sharing ``offsets``; returns (nout, nvars, length) float32.
+
+    Output row ``r`` is input row ``row_order[r]`` (all rows in order when ``row_order`` is None),
+    which lets callers shuffle for free while building the batch tensor.
+    """
     wrap = pad_mode == "wrap"
     offsets = np.ascontiguousarray(offsets, dtype=np.int64)
+    if row_order is not None:
+        row_order = np.ascontiguousarray(row_order, dtype=np.int64)
     if resolve_backend(backend) == "rust":
         return _native.pad_and_stack(
             [np.ascontiguousarray(c, dtype=np.float32) for c in contents],
@@ -142,8 +154,9 @@ def pad_and_stack(
             np.array([p.pad_value for p in params], dtype=np.float32),
             int(length),
             bool(wrap),
+            row_order,
         )
-    return _pad_and_stack_python(contents, offsets, params, length, wrap)
+    return _pad_and_stack_python(contents, offsets, params, length, wrap, row_order)
 
 
 def pad(a, length: int, value: float = 0.0, backend: str | None = None) -> np.ndarray:
@@ -167,21 +180,25 @@ def finalize_group(
     length: int | None,
     pad_mode: str,
     backend: str | None = None,
+    row_order: np.ndarray | None = None,
 ) -> np.ndarray:
     """Build one input group tensor: (N, C, L) for jagged groups, (N, C) for per-jet scalars."""
     if length is None:
         cols = [
             _transform(_to_numpy_1d(table[n]), p) for n, p in zip(var_names, params, strict=True)
         ]
-        return np.stack(cols, axis=1)
+        out = np.stack(cols, axis=1)
+        return out if row_order is None else out[row_order]
     jagged = [get_content_and_offsets(_as_jagged(table[n])) for n in var_names]
     shared = jagged[0][1]
     if all(np.array_equal(o, shared) for _, o in jagged):
-        return pad_and_stack([c for c, _ in jagged], shared, params, length, pad_mode, backend)
+        return pad_and_stack(
+            [c for c, _ in jagged], shared, params, length, pad_mode, backend, row_order
+        )
     # variables with different structure: run the kernel per variable
     return np.concatenate(
         [
-            pad_and_stack([c], o, [p], length, pad_mode, backend)
+            pad_and_stack([c], o, [p], length, pad_mode, backend, row_order)
             for (c, o), p in zip(jagged, params, strict=True)
         ],
         axis=1,

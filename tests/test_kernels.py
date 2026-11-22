@@ -140,6 +140,12 @@ class TestFusedPadAndStack:
                 row = np.asarray(table[name][i])
                 np.testing.assert_allclose(out[i, v, : len(row)], row)
                 np.testing.assert_array_equal(out[i, v, len(row) :], 0.0)
+        # the per-variable fallback must apply the same row permutation to every variable
+        order = np.array([2, 0, 1])
+        shuffled = finalize_group(
+            table, ["a", "b"], [VarParams()] * 2, 4, "constant", backend=backend, row_order=order
+        )
+        np.testing.assert_array_equal(shuffled, out[order])
 
     @pytest.mark.parametrize("wrap", [False, True])
     def test_matches_reference_loop(self, backend, wrap):
@@ -163,6 +169,31 @@ class TestFusedPadAndStack:
             out, reference(contents, offsets, params, 128, wrap), rtol=1e-6, atol=1e-6
         )
         assert out.dtype == np.float32 and out.flags["C_CONTIGUOUS"]
+
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_row_order_equals_permuting_output(self, backend, wrap):
+        rng = np.random.default_rng(5)
+        rows = rng.integers(0, 30, 200)
+        offsets = np.concatenate([[0], np.cumsum(rows)]).astype(np.int64)
+        contents = [rng.normal(size=offsets[-1]).astype(np.float32) for _ in range(3)]
+        params = [VarParams(0.5, 2.0), VarParams(), VarParams(pad_value=7.0)]
+        mode = "wrap" if wrap else "constant"
+        full = pad_and_stack(contents, offsets, params, 32, mode, backend=backend)
+        order = np.concatenate([rng.permutation(200), [3, 3, 199]])  # permutation + repeats
+        got = pad_and_stack(contents, offsets, params, 32, mode, backend=backend, row_order=order)
+        np.testing.assert_array_equal(got, full[order])
+
+    def test_invalid_row_order_rejected(self, backend):
+        offsets = np.array([0, 2, 3], np.int64)
+        with pytest.raises((ValueError, IndexError)):
+            pad_and_stack(
+                [np.ones(3, np.float32)],
+                offsets,
+                [VarParams()],
+                4,
+                backend=backend,
+                row_order=np.array([0, 5]),
+            )
 
     def test_empty_input(self, backend):
         out = pad_and_stack(

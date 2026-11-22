@@ -160,11 +160,14 @@ class BeaverDataset(IterableDataset):
             return tables[0]
         return {k: ak.concatenate([t[k] for t in tables]) for k in self.branches}
 
-    def _produce(self, reads) -> dict[str, Any] | None:
+    def _produce(self, reads, rng: np.random.Generator | None) -> dict[str, Any] | None:
         table = self._read(reads)
         if table is None or len(next(iter(table.values()))) == 0:
             return None
-        return finalize(table, self.config, for_training=self.for_training, backend=self.backend)
+        # shuffling is fused into the padding kernel (no extra copy of the padded arrays)
+        return finalize(
+            table, self.config, for_training=self.for_training, backend=self.backend, rng=rng
+        )
 
     def __iter__(
         self,
@@ -183,8 +186,10 @@ class BeaverDataset(IterableDataset):
                 key = tuple(reads)
                 if self.in_memory and key in self._cache:
                     arrays = self._cache[key]
+                    if self.shuffle:
+                        arrays = _take(arrays, rng.permutation(len(arrays["label"])))
                 else:
-                    arrays = self._produce(reads)
+                    arrays = self._produce(reads, rng if self.shuffle else None)
                     if self.in_memory and arrays is not None:
                         self._cache[key] = arrays
                 if arrays is None or len(arrays["label"]) == 0:
@@ -193,8 +198,6 @@ class BeaverDataset(IterableDataset):
                 buffered += len(arrays["label"])
                 if buffered >= self.batch_size:
                     merged = _merge(buffer)
-                    if self.shuffle:
-                        merged = _take(merged, rng.permutation(len(merged["label"])))
                     nfull = (len(merged["label"]) // self.batch_size) * self.batch_size
                     for s in range(0, nfull, self.batch_size):
                         yield _to_batch(_take(merged, slice(s, s + self.batch_size)))

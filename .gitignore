@@ -12,3 +12,5 @@ coverage.xml
 checkpoints/
 runs/
 outputs/
+native/target/
+*.so

@@ -45,15 +45,18 @@ def finalize(
     data_config: DataConfig,
     for_training: bool = True,
     backend: str | None = None,
+    rng: np.random.Generator | None = None,
 ) -> dict[str, Any]:
-    """Selection -> new variables -> inputs/labels/observers.
+    """New variables -> selection -> inputs/labels/observers.
 
+    If ``rng`` is given, events are shuffled (fused into the padding kernel).
     Returns ``{"inputs": {group: (N, C[, L]) float32}, "label": (N,) | (N, k), "observers": {...}}``.
     """
     selection = data_config.selection if for_training else data_config.test_time_selection
     # derived variables first, so selections may use them (as in weaver)
     table = build_new_variables(dict(table), data_config.new_variables)
     table = apply_selection(table, selection)
+    order = rng.permutation(num_rows(table)) if rng is not None else None
 
     inputs = {}
     for name, group in data_config.inputs.items():
@@ -65,14 +68,23 @@ def finalize(
                 )
             params.append(VarParams(v.center, v.scale, v.min, v.max, v.pad_value))
         inputs[name] = finalize_group(
-            table, group.variable_names, params, group.length, group.pad_mode, backend
+            table,
+            group.variable_names,
+            params,
+            group.length,
+            group.pad_mode,
+            backend,
+            row_order=order,
         )
 
-    out: dict[str, Any] = {"inputs": inputs, "label": build_labels(table, data_config)}
+    def perm(a: np.ndarray) -> np.ndarray:
+        return a if order is None else a[order]
+
+    out: dict[str, Any] = {"inputs": inputs, "label": perm(build_labels(table, data_config))}
     names = list(data_config.monitor_variables) + (
         [] if for_training else list(data_config.observers)
     )
-    out["observers"] = {k: _np(evaluate(k, table)) for k in dict.fromkeys(names)}
+    out["observers"] = {k: perm(_np(evaluate(k, table))) for k in dict.fromkeys(names)}
     return out
 
 

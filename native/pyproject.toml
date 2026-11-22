@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "beaver-native"
+version = "0.1.0"
+description = "Parallel Rust kernels for beaver (fused standardize/pad/stack)"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = ["numpy>=1.24"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "beaver_native._core"
+features = ["python", "pyo3/extension-module"]

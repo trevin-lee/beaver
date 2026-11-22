@@ -1,0 +1,26 @@
+[package]
+name = "beaver-native"
+version = "0.1.0"
+edition = "2021"
+description = "Parallel native kernels for the beaver HEP ML data pipeline"
+license = "MIT"
+publish = false
+
+[lib]
+name = "beaver_native"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Python bindings (enabled by maturin); kernel tests run without them: `cargo test`
+python = ["dep:pyo3", "dep:numpy"]
+
+[dependencies]
+pyo3 = { version = "0.30", optional = true }
+numpy = { version = "0.30", optional = true }
+rayon = "1.12"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
