@@ -39,9 +39,11 @@ def test_part_output_shape_and_cls_token_sees_particles():
     x, v, mask = toy_batch()
     out = model(x, v=v, mask=mask)
     assert out.shape == (6, 3)
+    # change one feature of the first (real) particle -> output must change. A uniform shift of all
+    # features of a particle would be removed exactly by the embedding's LayerNorm, so perturb one.
     x2 = x.clone()
-    x2[:, :, 0] += 5.0  # change a real particle -> output must change
-    assert not torch.allclose(model(x2, v=v, mask=mask), out)
+    x2[:, 0, 0] += 5.0
+    assert (model(x2, v=v, mask=mask) - out).abs().max() > 1e-3
 
 
 @pytest.mark.parametrize("sparse", [True, False])
