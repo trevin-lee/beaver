@@ -48,14 +48,11 @@ all = ["beaver[clearml,mlflow,dev]"]
 beaver = "beaver.cli:main"
 
 [project.urls]
-Homepage = "https://gitlab.nrp-nautilus.io/cms-ml/model-dev"
-Repository = "https://gitlab.nrp-nautilus.io/cms-ml/model-dev"
+Homepage = "https://gitlab.nrp-nautilus.io/Trevin/beaver"
+Repository = "https://gitlab.nrp-nautilus.io/Trevin/beaver"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src"]
-
-[tool.hatch.build.targets.wheel.sources]
-"src" = "beaver"
+packages = ["src/beaver"]
 
 [tool.ruff]
 line-length = 100
