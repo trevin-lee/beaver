@@ -116,6 +116,19 @@ def run_config(tmp_path, toy_files, examples_dir):
     return path, tmp_path
 
 
+def test_threaded_loader_training(run_config):
+    from beaver.cli import main
+
+    path, tmp = run_config
+    cfg = yaml.safe_load(path.read_text())
+    cfg["train"].update(
+        {"loader": "threads", "epochs": 1, "checkpoint_dir": str(tmp / "ckpt_threads")}
+    )
+    path.write_text(yaml.safe_dump(cfg))
+    assert main(["train", str(path)]) == 0
+    assert torch.load(tmp / "ckpt_threads" / "last.pt", weights_only=False)["global_step"] == 20
+
+
 def test_end_to_end_train_resume_predict_export(run_config):
     import awkward as ak
 

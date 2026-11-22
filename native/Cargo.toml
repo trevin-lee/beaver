@@ -19,6 +19,9 @@ python = ["dep:pyo3", "dep:numpy"]
 pyo3 = { version = "0.30", optional = true }
 numpy = { version = "0.30", optional = true }
 rayon = "1.12"
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "lz4"] }
+arrow-array = "60"
+arrow-schema = "60"
 
 [profile.release]
 lto = "fat"

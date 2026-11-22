@@ -8,7 +8,6 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-import awkward as ak
 import numpy as np
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
@@ -153,12 +152,7 @@ class BeaverDataset(IterableDataset):
         return [[c[k] for c in per_unit if k < len(c)] for k in range(nfetch)]
 
     def _read(self, reads: list[tuple[str, int, int]]) -> dict[str, Any] | None:
-        tables = [self.reader.read(p, self.branches, a, b) for p, a, b in reads if b > a]
-        if not tables:
-            return None
-        if len(tables) == 1:
-            return tables[0]
-        return {k: ak.concatenate([t[k] for t in tables]) for k in self.branches}
+        return self.reader.read_many(reads, self.branches, backend=self.backend)
 
     def _produce(self, reads, rng: np.random.Generator | None) -> dict[str, Any] | None:
         table = self._read(reads)

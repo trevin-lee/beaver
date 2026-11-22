@@ -105,15 +105,10 @@ jobs:
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e . ./native
       - uses: dtolnay/rust-toolchain@stable
-      - name: Benchmark data pipeline (python vs rust)
+      - name: Side-by-side benchmark (python vs rust)
         run: |
-          {
-            echo '### Data pipeline benchmark (200k JetClass-shaped jets, one process)'
-            echo '```'
-            python benchmarks/bench_pipeline.py --jets 200000 --backend python
-            python benchmarks/bench_pipeline.py --jets 200000 --backend rust
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          python benchmarks/compare.py --files 8 --jets-per-file 25000 --workers 2 --repeat 2 --out bench.md
+          cat bench.md >> "$GITHUB_STEP_SUMMARY"
 
   wheels:
     name: beaver-native wheel (${{ matrix.os }})

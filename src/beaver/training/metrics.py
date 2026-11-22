@@ -5,9 +5,23 @@ from __future__ import annotations
 import numpy as np
 
 
+def _native():
+    from beaver.data.kernels import _native as native
+    from beaver.data.kernels import resolve_backend
+
+    return native if resolve_backend() == "rust" else None
+
+
 def roc_auc(y_true: np.ndarray, score: np.ndarray) -> float:
     """Binary ROC AUC via the rank-sum statistic (ties get average rank)."""
     y_true = np.asarray(y_true).astype(bool)
+    native = _native()
+    if native is not None:
+        return float(
+            native.roc_auc(
+                np.ascontiguousarray(y_true), np.ascontiguousarray(score, dtype=np.float64)
+            )
+        )
     n_pos, n_neg = y_true.sum(), (~y_true).sum()
     if n_pos == 0 or n_neg == 0:
         return float("nan")
@@ -25,6 +39,15 @@ def rejection_at(sig_score: np.ndarray, bkg_score: np.ndarray, eff: float) -> fl
     """Background rejection 1/eps_B at signal efficiency ``eff``."""
     if len(sig_score) == 0 or len(bkg_score) == 0:
         return float("nan")
+    native = _native()
+    if native is not None:
+        return float(
+            native.rejection_at(
+                np.ascontiguousarray(sig_score, dtype=np.float64),
+                np.ascontiguousarray(bkg_score, dtype=np.float64),
+                eff,
+            )
+        )
     cut = np.quantile(sig_score, 1 - eff)
     eps_b = np.mean(bkg_score >= cut)
     return float("inf") if eps_b == 0 else float(1.0 / eps_b)

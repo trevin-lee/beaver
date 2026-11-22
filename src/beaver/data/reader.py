@@ -81,6 +81,39 @@ class FileReader:
         with h5py.File(path, "r") as f:
             return {b: ak.Array(f[b][start:stop]) for b in branches}
 
+    def read_many(
+        self, reads: list[tuple[str, int, int]], branches: list[str], backend: str | None = None
+    ) -> dict[str, Any] | None:
+        """Read and concatenate ``branches`` for several (path, start, stop) slices.
+
+        With the rust backend and parquet inputs, row groups are decoded in parallel natively;
+        jagged columns come back as float32 (values are fed to float32 kernels anyway).
+        """
+        from .kernels import resolve_backend
+
+        reads = [(str(p), int(a), int(b)) for p, a, b in reads if b > a]
+        if not reads:
+            return None
+        if resolve_backend(backend) == "rust" and all(p.endswith(".parquet") for p, _, _ in reads):
+            import beaver_native
+
+            cols = beaver_native.read_parquet(reads, list(branches))
+            out: dict[str, Any] = {}
+            for name, (kind, values, offsets) in zip(branches, cols, strict=True):
+                if kind == "jagged":
+                    out[name] = ak.Array(
+                        ak.contents.ListOffsetArray(
+                            ak.index.Index64(offsets), ak.contents.NumpyArray(values)
+                        )
+                    )
+                else:
+                    out[name] = ak.Array(values)
+            return out
+        tables = [self.read(p, branches, a, b) for p, a, b in reads]
+        if len(tables) == 1:
+            return tables[0]
+        return {k: ak.concatenate([t[k] for t in tables]) for k in branches}
+
     def get_num_entries(self, filepath: Path | str) -> int:
         filepath = str(filepath)
         ext = Path(filepath).suffix.lower()

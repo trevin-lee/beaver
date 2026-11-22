@@ -9,8 +9,8 @@ import numpy as np
 
 from beaver.config.data_config import DataConfig
 
-from .expr import build_new_variables, evaluate
-from .kernels import VarParams, finalize_group
+from .expr import Unsupported, build_new_variables, evaluate, native_new_variables
+from .kernels import VarParams, finalize_group, resolve_backend
 
 
 def apply_selection(table: dict[str, Any], selection: str | None) -> dict[str, Any]:
@@ -21,6 +21,24 @@ def apply_selection(table: dict[str, Any], selection: str | None) -> dict[str, A
     mask = ak.to_numpy(mask) if isinstance(mask, ak.Array) else np.asarray(mask)
     mask = mask.astype(bool)
     return {k: v[mask] for k, v in table.items()}
+
+
+def derive_and_select(
+    table: dict[str, Any],
+    new_variables: dict[str, str],
+    selection: str | None,
+    backend: str | None = None,
+) -> dict[str, Any]:
+    """Build new variables, then apply the selection; native engine when the backend is rust."""
+    if resolve_backend(backend) == "rust" and (new_variables or selection):
+        try:
+            table, mask = native_new_variables(dict(table), new_variables, selection)
+        except Unsupported:
+            pass
+        else:
+            return table if mask is None else {k: v[mask] for k, v in table.items()}
+    table = build_new_variables(dict(table), new_variables)
+    return apply_selection(table, selection)
 
 
 def num_rows(table: dict[str, Any]) -> int:
@@ -54,8 +72,7 @@ def finalize(
     """
     selection = data_config.selection if for_training else data_config.test_time_selection
     # derived variables first, so selections may use them (as in weaver)
-    table = build_new_variables(dict(table), data_config.new_variables)
-    table = apply_selection(table, selection)
+    table = derive_and_select(table, data_config.new_variables, selection, backend)
     order = rng.permutation(num_rows(table)) if rng is not None else None
 
     inputs = {}
@@ -96,8 +113,7 @@ def auto_standardize(data_config: DataConfig, table: dict[str, Any]) -> DataConf
     """
     if not data_config.needs_auto_standardization:
         return data_config
-    table = build_new_variables(dict(table), data_config.new_variables)
-    table = apply_selection(table, data_config.selection)
+    table = derive_and_select(table, data_config.new_variables, data_config.selection)
     cfg = data_config.model_copy(deep=True)
     for group in cfg.inputs.values():
         for v in group.variables:
@@ -112,7 +128,12 @@ def auto_standardize(data_config: DataConfig, table: dict[str, Any]) -> DataConf
             vals = vals[np.isfinite(vals)].astype(np.float64)
             if len(vals) == 0:
                 raise ValueError(f"No finite values to standardize '{v.name}'")
-            lo, center, hi = np.percentile(vals, [16, 50, 84])
+            if resolve_backend() == "rust":
+                from .kernels import _native
+
+                lo, center, hi = _native.quantiles(vals, [0.16, 0.50, 0.84])
+            else:
+                lo, center, hi = np.percentile(vals, [16, 50, 84])
             width = max(hi - center, center - lo)
             v.center = float(center)
             v.scale = float(1.0 / width) if width > 0 else 1.0

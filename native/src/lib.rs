@@ -1,13 +1,20 @@
 //! Python bindings for beaver's native kernels.
 
+pub mod expr;
 pub mod kernels;
+pub mod metrics;
+pub mod reader;
 
 #[cfg(feature = "python")]
 mod python {
+    use crate::expr::{Env, Instr, Val};
     use crate::kernels::{pad_and_stack_into, validate, VarParams};
-    use numpy::{IntoPyArray, PyArray3, PyArrayMethods, PyReadonlyArray1};
+    use crate::reader::{self, Column};
+    use numpy::{IntoPyArray, PyArray1, PyArray3, PyArrayMethods, PyReadonlyArray1};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
+    use std::borrow::Cow;
+    use std::sync::Arc;
 
     /// Fused standardize/clip/pad/nan_to_num/stack over variables sharing ``offsets``.
     ///
@@ -76,6 +83,167 @@ mod python {
         out.into_pyarray(py).reshape([nout, nvars, length])
     }
 
+    /// Number of rows in a parquet file (from the footer).
+    #[pyfunction]
+    fn parquet_num_rows(path: &str) -> PyResult<i64> {
+        reader::num_rows(path).map_err(PyValueError::new_err)
+    }
+
+    type ColOut<'py> = (String, Bound<'py, PyAny>, Option<Bound<'py, PyArray1<i64>>>);
+
+    /// Read columns for (path, start, stop) slices, decoding row groups in parallel.
+    /// Returns [(kind, values, offsets_or_None)] per column; kind is jagged/f32/f64/i64/bool.
+    #[pyfunction]
+    fn read_parquet<'py>(
+        py: Python<'py>,
+        slices: Vec<(String, i64, i64)>,
+        columns: Vec<String>,
+    ) -> PyResult<Vec<ColOut<'py>>> {
+        let cols = py
+            .detach(|| reader::read(&slices, &columns))
+            .map_err(PyValueError::new_err)?;
+        Ok(cols
+            .into_iter()
+            .map(|c| match c {
+                Column::Jagged { content, offsets } => (
+                    "jagged".to_string(),
+                    content.into_pyarray(py).into_any(),
+                    Some(offsets.into_pyarray(py)),
+                ),
+                Column::F32(v) => ("f32".to_string(), v.into_pyarray(py).into_any(), None),
+                Column::F64(v) => ("f64".to_string(), v.into_pyarray(py).into_any(), None),
+                Column::I64(v) => ("i64".to_string(), v.into_pyarray(py).into_any(), None),
+                Column::Bool(v) => ("bool".to_string(), v.into_pyarray(py).into_any(), None),
+            })
+            .collect())
+    }
+
+    type ExprIn<'py> = (
+        String,
+        PyReadonlyArray1<'py, f32>,
+        Option<PyReadonlyArray1<'py, i64>>,
+    );
+    type ExprOut<'py> = (Bound<'py, PyArray1<f32>>, Option<Bound<'py, PyArray1<i64>>>);
+
+    /// Evaluate a compiled expression program (see beaver.data.expr.compile_program).
+    /// Inputs are (name, values, offsets_or_None); outputs are registers to return as
+    /// (values, offsets_or_None) -- scalars are broadcast to per-row arrays.
+    #[pyfunction]
+    fn eval_program<'py>(
+        py: Python<'py>,
+        program: Vec<(String, Vec<usize>, f64, String)>,
+        inputs: Vec<ExprIn<'py>>,
+        outputs: Vec<usize>,
+        nrows: usize,
+    ) -> PyResult<Vec<ExprOut<'py>>> {
+        let err = |e: numpy::AsSliceError| PyValueError::new_err(e.to_string());
+        let prog: Vec<Instr> = program
+            .into_iter()
+            .map(|(op, args, value, name)| Instr {
+                op,
+                args,
+                value,
+                name,
+            })
+            .collect();
+        let mut structures: Vec<Arc<Vec<i64>>> = Vec::new();
+        let mut vals: Vec<(String, Val<'_>)> = Vec::with_capacity(inputs.len());
+        for (name, values, offsets) in &inputs {
+            let data = values.as_slice().map_err(err)?;
+            match offsets {
+                Some(o) => {
+                    let o = o.as_slice().map_err(err)?;
+                    if o.len() != nrows + 1
+                        || (*o.last().unwrap() as usize) != data.len()
+                        || o[0] != 0
+                    {
+                        return Err(PyValueError::new_err(format!("bad offsets for '{name}'")));
+                    }
+                    let sid = match structures.iter().position(|s| s.as_slice() == o) {
+                        Some(i) => i,
+                        None => {
+                            structures.push(Arc::new(o.to_vec()));
+                            structures.len() - 1
+                        }
+                    };
+                    vals.push((name.clone(), Val::Jag(Arc::new(Cow::Borrowed(data)), sid)));
+                }
+                None => {
+                    if data.len() != nrows {
+                        return Err(PyValueError::new_err(format!(
+                            "'{name}' has {} rows, expected {nrows}",
+                            data.len()
+                        )));
+                    }
+                    vals.push((name.clone(), Val::Flat(Arc::new(Cow::Borrowed(data)))));
+                }
+            }
+        }
+        let env = Env { structures, nrows };
+        let regs = py
+            .detach(|| env.eval(&prog, &vals))
+            .map_err(PyValueError::new_err)?;
+        let mut out = Vec::with_capacity(outputs.len());
+        for r in outputs {
+            let v = regs
+                .get(r)
+                .ok_or_else(|| PyValueError::new_err("bad output register"))?;
+            out.push(match v {
+                Val::Scalar(x) => (vec![*x; nrows].into_pyarray(py), None),
+                Val::Flat(d) => (d.to_vec().into_pyarray(py), None),
+                Val::Jag(d, s) => (
+                    d.to_vec().into_pyarray(py),
+                    Some(env.structures[*s].to_vec().into_pyarray(py)),
+                ),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Binary ROC AUC (average ranks for ties).
+    #[pyfunction]
+    fn roc_auc(
+        py: Python<'_>,
+        labels: PyReadonlyArray1<'_, bool>,
+        scores: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<f64> {
+        let err = |e: numpy::AsSliceError| PyValueError::new_err(e.to_string());
+        let (l, s) = (
+            labels.as_slice().map_err(err)?,
+            scores.as_slice().map_err(err)?,
+        );
+        if l.len() != s.len() {
+            return Err(PyValueError::new_err("labels and scores differ in length"));
+        }
+        Ok(py.detach(|| crate::metrics::roc_auc(l, s)))
+    }
+
+    /// numpy.quantile with the default linear method.
+    #[pyfunction]
+    fn quantiles(
+        py: Python<'_>,
+        values: PyReadonlyArray1<'_, f64>,
+        qs: Vec<f64>,
+    ) -> PyResult<Vec<f64>> {
+        let v = values
+            .as_slice()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(py.detach(|| crate::metrics::quantiles(v, &qs)))
+    }
+
+    /// Background rejection 1/eps_B at signal efficiency `eff`.
+    #[pyfunction]
+    fn rejection_at(
+        py: Python<'_>,
+        sig: PyReadonlyArray1<'_, f64>,
+        bkg: PyReadonlyArray1<'_, f64>,
+        eff: f64,
+    ) -> PyResult<f64> {
+        let err = |e: numpy::AsSliceError| PyValueError::new_err(e.to_string());
+        let (s, b) = (sig.as_slice().map_err(err)?, bkg.as_slice().map_err(err)?);
+        Ok(py.detach(|| crate::metrics::rejection_at(s, b, eff)))
+    }
+
     /// Number of threads in rayon's global pool (set RAYON_NUM_THREADS to change).
     #[pyfunction]
     fn num_threads() -> usize {
@@ -86,6 +254,12 @@ mod python {
     fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(pad_and_stack, m)?)?;
         m.add_function(wrap_pyfunction!(num_threads, m)?)?;
+        m.add_function(wrap_pyfunction!(parquet_num_rows, m)?)?;
+        m.add_function(wrap_pyfunction!(read_parquet, m)?)?;
+        m.add_function(wrap_pyfunction!(eval_program, m)?)?;
+        m.add_function(wrap_pyfunction!(roc_auc, m)?)?;
+        m.add_function(wrap_pyfunction!(quantiles, m)?)?;
+        m.add_function(wrap_pyfunction!(rejection_at, m)?)?;
         Ok(())
     }
 }

@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from beaver.config.train_config import TrainConfig
+from beaver.data.loader import ThreadedLoader
 from beaver.distributed.context import DistributedContext
 from beaver.tracking.null_tracker import NullTracker
 from beaver.tracking.tracker import Tracker
@@ -82,7 +83,11 @@ class Trainer:
         with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
             return self.model(**kwargs)
 
-    def _loader(self, dataset, persistent: bool) -> DataLoader:
+    def _loader(self, dataset, persistent: bool):
+        if self.config.loader == "threads":
+            return ThreadedLoader(
+                dataset, prefetch=4 * self.config.prefetch_factor, pin_memory=self.config.pin_memory
+            )
         nw = self.config.num_workers
         return DataLoader(
             dataset,

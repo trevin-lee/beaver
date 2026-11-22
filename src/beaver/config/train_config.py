@@ -38,7 +38,13 @@ class TrainConfig(BaseModel):
     compile_model: bool = Field(default=False, description="torch.compile the model")
 
     # Data loading
-    num_workers: int = Field(default=2, description="DataLoader workers per process")
+    loader: Literal["processes", "threads"] = Field(
+        default="processes",
+        description="processes: torch DataLoader workers; threads: in-process prefetch thread (best with rust)",
+    )
+    num_workers: int = Field(
+        default=2, description="DataLoader workers per process (loader=processes)"
+    )
     pin_memory: bool = Field(default=True)
     prefetch_factor: int = Field(default=2)
     fetch_step: float = Field(default=0.01, description="Fraction of each file read per fetch")

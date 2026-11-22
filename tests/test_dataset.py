@@ -149,3 +149,37 @@ def test_dataloader_workers_partition_data(toy_files, top_data_config):
     loader = torch.utils.data.DataLoader(ds, batch_size=None, num_workers=2)
     total = sum(len(lbl) for _, lbl, _ in loader)
     assert total == 3 * 1200
+
+
+def test_threaded_loader_yields_same_events(toy_files, top_data_config):
+    from beaver.data import ThreadedLoader
+
+    ds = BeaverDataset(
+        top_data_config, toy_files["train"], batch_size=100, drop_last=False, shuffle=False
+    )
+    plain = torch.cat([lbl for _, lbl, _ in ds])
+    threaded = torch.cat([lbl for _, lbl, _ in ThreadedLoader(ds, prefetch=2)])
+    assert torch.equal(plain, threaded)
+
+
+def test_threaded_loader_propagates_errors_and_stops_early():
+    from beaver.data import ThreadedLoader
+
+    def boom():
+        yield 1
+        raise RuntimeError("producer failed")
+
+    it = iter(ThreadedLoader(boom()))
+    assert next(it) == 1
+    with pytest.raises(RuntimeError, match="producer failed"):
+        next(it)
+
+    def endless():
+        i = 0
+        while True:
+            yield i
+            i += 1
+
+    gen = iter(ThreadedLoader(endless(), prefetch=2))
+    assert [next(gen) for _ in range(5)] == [0, 1, 2, 3, 4]
+    gen.close()  # consumer stops early -> producer thread exits
