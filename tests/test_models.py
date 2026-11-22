@@ -1,4 +1,4 @@
-"""Model correctness: shapes, padding invariance, sparse/dense pair embedding, trimming."""
+"""YAML-mode model registry on top of the weaver models: shapes, padding invariance, trimming, binding."""
 
 import pytest
 import torch
@@ -49,7 +49,7 @@ def test_part_output_shape_and_cls_token_sees_particles():
 @pytest.mark.parametrize("sparse", [True, False])
 def test_part_is_invariant_to_extra_padding(sparse):
     torch.manual_seed(0)
-    model = small_part(trim=False, pair_embed_sparse=sparse).eval()
+    model = small_part(trim=False, pair_embed_sparse_eval=(sparse, sparse)).eval()
     x, v, mask = toy_batch()
     pad = lambda t: torch.cat([t, torch.full_like(t[..., :9], 3.0)], -1)  # noqa: E731
     out = model(x, v=v, mask=mask)
@@ -61,8 +61,8 @@ def test_part_is_invariant_to_extra_padding(sparse):
 
 def test_sparse_and_dense_pair_embedding_agree_in_eval():
     torch.manual_seed(0)
-    dense = small_part(trim=False, pair_embed_sparse=False).eval()
-    sparse = small_part(trim=False, pair_embed_sparse=True).eval()
+    dense = small_part(trim=False, pair_embed_sparse_eval=(False, False)).eval()
+    sparse = small_part(trim=False, pair_embed_sparse_eval=(True, True)).eval()
     sparse.load_state_dict(dense.state_dict())
     x, v, mask = toy_batch()
     torch.testing.assert_close(
@@ -81,7 +81,7 @@ def test_part_without_pair_features_and_backward():
 def test_trimmer_eval_keeps_all_particles_and_trims_padding():
     t = SequenceTrimmer(enabled=True, warmup_steps=0).eval()
     x, v, mask = toy_batch(p=30)
-    x2, v2, m2 = t(x, v, mask)
+    x2, v2, m2, _ = t(x, v, mask)
     assert m2.shape[-1] == int(mask.sum(-1).max())
     torch.testing.assert_close(m2.sum(-1).float(), mask.sum(-1))
 
@@ -90,7 +90,7 @@ def test_trimmer_train_drops_at_most_tail_particles():
     torch.manual_seed(0)
     t = SequenceTrimmer(enabled=True, warmup_steps=0).train()
     x, v, mask = toy_batch(n=64, p=40)
-    x2, v2, m2 = t(x, v, mask)
+    x2, v2, m2, _ = t(x, v, mask)
     assert m2.shape[-1] <= 40
     assert (m2.sum(-1) <= mask.sum(-1)).all()
 

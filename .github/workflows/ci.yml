@@ -89,7 +89,15 @@ jobs:
         run: pip install ./native
       - name: Check backend
         run: python -c "from beaver.data import resolve_backend, available_backends; print(available_backends()); assert resolve_backend() == '${{ matrix.backend }}'"
+      - name: Install weaver-core and particle_transformer (compatibility reference)
+        run: |
+          pip install "weaver-core==0.5.5"
+          git clone -q https://github.com/jet-universe/particle_transformer.git "$RUNNER_TEMP/particle_transformer"
+          git -C "$RUNNER_TEMP/particle_transformer" checkout -q 2925bdb249e8ef78560cc2b9b651eda3615da8c7
+          echo "BEAVER_PART_REPO=$RUNNER_TEMP/particle_transformer" >> "$GITHUB_ENV"
       - name: Test
+        env:
+          BEAVER_COMPAT_REQUIRED: "1"
         run: pytest tests -q --ignore=tests/test_clearml_integration.py
 
   benchmark:
