@@ -74,6 +74,39 @@ class ConfigLoader:
         }
 
     @property
+    def raw(self) -> dict:
+        """The raw YAML dictionary."""
+        return self._raw
+
+    def resolved_data(self) -> DataConfig:
+        """Data config with ``center: auto`` variables computed from the training files."""
+        cfg = self.data
+        if not cfg.needs_auto_standardization:
+            return cfg
+        import awkward as ak
+
+        from beaver.data.dataset import expand_files
+        from beaver.data.preprocess import auto_standardize
+        from beaver.data.reader import FileReader
+
+        reader, table, n = FileReader(cfg.treename), {}, 0
+        branches = sorted(cfg.get_load_branches(for_training=True))
+        for f in expand_files(self.data_paths["train"]):
+            take = min(
+                cfg.preprocess.max_events - n,
+                int(reader.get_num_entries(f) * cfg.preprocess.data_fraction),
+            )
+            if take <= 0:
+                break
+            part = reader.read(f, branches, 0, take)
+            table = (
+                part if not table else {k: ak.concatenate([table[k], part[k]]) for k in branches}
+            )
+            n += take
+        self._data_config = auto_standardize(cfg, table)
+        return self._data_config
+
+    @property
     def model(self) -> ModelConfig:
         """Get model configuration."""
         model_section = self._raw.get("model", {})

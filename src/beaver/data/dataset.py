@@ -1,231 +1,234 @@
-"""BeaverDataset - main dataset class for HEP data."""
+"""Streaming, sharded, batched dataset for HEP files."""
+
+from __future__ import annotations
 
 import glob
-from collections.abc import Iterator
+import os
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from typing import Any
 
+import awkward as ak
 import numpy as np
 import torch
-from torch.utils.data import IterableDataset
-
-try:
-    import awkward as ak
-except ImportError:
-    ak = None
+from torch.utils.data import IterableDataset, get_worker_info
 
 from beaver.config.data_config import DataConfig
 
+from .preprocess import finalize
+from .ranges import split_load_range, to_entries
 from .reader import FileReader
-from .transform import Transform
+
+
+def expand_files(patterns: str | Sequence[str]) -> list[str]:
+    """Expand glob pattern(s) into a sorted, de-duplicated file list."""
+    if isinstance(patterns, str):
+        patterns = [patterns]
+    files: list[str] = []
+    for p in patterns:
+        matched = sorted(glob.glob(os.path.expanduser(p)))
+        files.extend(matched if matched else ([p] if os.path.exists(p) else []))
+    files = list(dict.fromkeys(files))
+    if not files:
+        raise ValueError(f"No files found matching: {patterns}")
+    return files
+
+
+@dataclass(frozen=True)
+class Unit:
+    """A fractional slice of one file assigned to a shard."""
+
+    path: str
+    start: float
+    end: float
+
+
+def shard_units(
+    files: list[str], load_range: tuple[float, float], shard: int, num_shards: int
+) -> list[Unit]:
+    """Disjoint work units for ``shard`` of ``num_shards``.
+
+    With at least as many files as shards, files are dealt round-robin; otherwise each file's
+    range is cut into ``num_shards`` equal pieces and each shard takes one piece of every file.
+    """
+    lo, hi = load_range
+    if len(files) >= num_shards:
+        return [Unit(f, lo, hi) for f in files[shard::num_shards]]
+    width = (hi - lo) / num_shards
+    return [Unit(f, lo + shard * width, lo + (shard + 1) * width) for f in files]
+
+
+def _dist_info() -> tuple[int, int]:
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_rank(), torch.distributed.get_world_size()
+    return int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
 
 
 class BeaverDataset(IterableDataset):
-    """
-    Iterable dataset for HEP data.
+    """Iterable dataset yielding ready-made batches.
 
-    Streams data from ROOT/HDF5/Parquet files with on-the-fly preprocessing.
-    Compatible with weaver data config format.
+    Each fetch reads ``fetch_step`` (fraction) of every file in this shard, so batches mix
+    events across files; events are shuffled within a buffer of fetched events. Sharding is
+    over (DDP rank x DataLoader worker), so each event is seen once per pass across all ranks.
+
+    Yields ``(inputs, label, observers)`` with ``inputs = {group: Tensor(B, C[, L])}``.
+    Use with ``DataLoader(dataset, batch_size=None)``.
     """
 
     def __init__(
         self,
         data_config: DataConfig,
-        file_pattern: str,
+        files: str | Sequence[str],
+        batch_size: int = 512,
         for_training: bool = True,
-        shuffle: bool = True,
-        chunk_size: int = 10000,
+        shuffle: bool | None = None,
+        load_range: tuple[float, float] = (0.0, 1.0),
+        fetch_step: float = 0.01,
+        fetch_by_files: bool = False,
+        files_per_fetch: int = 4,
+        infinite: bool = False,
+        drop_last: bool | None = None,
+        seed: int = 0,
+        backend: str | None = None,
+        in_memory: bool = False,
     ):
-        """
-        Initialize dataset.
-
-        Args:
-            data_config: Data configuration (weaver-compatible)
-            file_pattern: Glob pattern for data files
-            for_training: Whether dataset is used for training
-            shuffle: Whether to shuffle data (only when for_training=True)
-            chunk_size: Number of events to load at a time
-        """
         self.config = data_config
-        self.file_pattern = file_pattern
+        self.files = expand_files(files)
+        self.batch_size = batch_size
         self.for_training = for_training
-        self.shuffle = shuffle and for_training
-        self.chunk_size = chunk_size
-
-        # Resolve file list
-        self.files = sorted(glob.glob(file_pattern))
-        if not self.files:
-            raise ValueError(f"No files found matching: {file_pattern}")
-
-        # Reader
+        self.shuffle = for_training if shuffle is None else shuffle
+        self.load_range = tuple(load_range)
+        self.fetch_step = fetch_step
+        self.fetch_by_files = fetch_by_files
+        self.files_per_fetch = files_per_fetch
+        self.infinite = infinite
+        self.drop_last = for_training if drop_last is None else drop_last
+        self.seed = seed
+        self.backend = backend
+        self.in_memory = in_memory
         self.reader = FileReader(treename=data_config.treename)
+        self.branches = sorted(data_config.get_load_branches(for_training=for_training))
+        self._epoch = 0
+        self._cache: dict[tuple, dict[str, Any]] = {}
 
-        # Branches to load
-        self.branches = list(data_config.get_load_branches(for_training=for_training))
+    def set_epoch(self, epoch: int) -> None:
+        """Reseed shuffling for a new (finite) epoch; call before creating the iterator."""
+        self._epoch = epoch
 
-    def __iter__(self) -> Iterator[tuple[dict, dict, dict]]:
-        """
-        Yield (inputs, labels, observers) tuples.
+    # ------------------------------------------------------------------ sizing
+    def num_entries(self) -> int:
+        """Entries before selection across all shards (for progress estimates)."""
+        lo, hi = self.load_range
+        return sum(int(round((hi - lo) * self.reader.get_num_entries(f))) for f in self.files)
 
-        inputs: dict[str, Tensor] - input feature groups
-        labels: dict[str, Tensor] - label tensors
-        observers: dict[str, Any] - observer variables
-        """
-        worker_info = torch.utils.data.get_worker_info()
+    # ---------------------------------------------------------------- iteration
+    def _shard(self) -> tuple[int, int, int]:
+        rank, world = _dist_info()
+        info = get_worker_info()
+        wid, nworkers = (info.id, info.num_workers) if info is not None else (0, 1)
+        return rank * nworkers + wid, world * nworkers, wid
 
-        # Split files across workers
-        files = self.files
-        if worker_info is not None:
-            files = files[worker_info.id :: worker_info.num_workers]
-
-        if not files:
-            return
-
-        if self.shuffle:
-            files = list(files)
-            np.random.shuffle(files)
-
-        for filepath in files:
-            yield from self._process_file(filepath)
-
-    def _process_file(self, filepath: str) -> Iterator[tuple[dict, dict, dict]]:
-        """Process a single file and yield samples."""
-        num_entries = self.reader.get_num_entries(filepath)
-
-        # Process in chunks
-        for start in range(0, num_entries, self.chunk_size):
-            stop = min(start + self.chunk_size, num_entries)
-
-            # Read chunk
-            data = self.reader.read(
-                filepath,
-                branches=self.branches,
-                entry_start=start,
-                entry_stop=stop,
-            )
-
-            # Apply selection
-            mask = self._apply_selection(data)
-            if mask is not None:
-                data = self._apply_mask(data, mask)
-                n_after = self._get_length(data)
-                if n_after == 0:
-                    continue
-
-            # Build new variables
-            data = self._build_new_variables(data)
-
-            # Get number of samples
-            n_samples = self._get_length(data)
-            indices = np.arange(n_samples)
-
+    def _fetch_plan(
+        self, units: list[Unit], rng: np.random.Generator
+    ) -> list[list[tuple[str, int, int]]]:
+        """List of fetches; each fetch is a list of (path, entry_start, entry_stop) reads."""
+        if self.fetch_by_files:
+            order = rng.permutation(len(units)) if self.shuffle else np.arange(len(units))
+            plan = []
+            for i in range(0, len(order), self.files_per_fetch):
+                reads = []
+                for u in (units[j] for j in order[i : i + self.files_per_fetch]):
+                    n = self.reader.get_num_entries(u.path)
+                    reads.append((u.path, *to_entries((u.start, u.end), n)))
+                plan.append(reads)
+            return plan
+        per_unit = []
+        for u in units:
+            n = self.reader.get_num_entries(u.path)
+            chunks = [to_entries(r, n) for r in split_load_range((u.start, u.end), self.fetch_step)]
             if self.shuffle:
-                np.random.shuffle(indices)
+                chunks = [chunks[i] for i in rng.permutation(len(chunks))]
+            per_unit.append([(u.path, a, b) for a, b in chunks if b > a])
+        nfetch = max((len(c) for c in per_unit), default=0)
+        return [[c[k] for c in per_unit if k < len(c)] for k in range(nfetch)]
 
-            # Yield individual samples
-            for idx in indices:
-                sample = self._get_sample(data, idx)
-                yield self._build_output(sample)
-
-    def _get_length(self, data: dict) -> int:
-        """Get number of entries in data dict."""
-        first_key = next(iter(data.keys()))
-        arr = data[first_key]
-        if ak is not None and isinstance(arr, ak.Array):
-            return len(arr)
-        return len(np.asarray(arr))
-
-    def _apply_mask(self, data: dict, mask: np.ndarray) -> dict:
-        """Apply boolean mask to all arrays in data."""
-        return {k: v[mask] for k, v in data.items()}
-
-    def _get_sample(self, data: dict, idx: int) -> dict:
-        """Extract single sample from data dict."""
-        return {k: v[idx] for k, v in data.items()}
-
-    def _apply_selection(self, data: dict) -> np.ndarray | None:
-        """Apply selection cuts, return boolean mask."""
-        selection = self.config.selection if self.for_training else self.config.test_time_selection
-        if not selection:
+    def _read(self, reads: list[tuple[str, int, int]]) -> dict[str, Any] | None:
+        tables = [self.reader.read(p, self.branches, a, b) for p, a, b in reads if b > a]
+        if not tables:
             return None
+        if len(tables) == 1:
+            return tables[0]
+        return {k: ak.concatenate([t[k] for t in tables]) for k in self.branches}
 
-        # Build evaluation context
-        context = {"np": np}
-        if ak is not None:
-            context["ak"] = ak
-        context.update(data)
+    def _produce(self, reads) -> dict[str, Any] | None:
+        table = self._read(reads)
+        if table is None or len(next(iter(table.values()))) == 0:
+            return None
+        return finalize(table, self.config, for_training=self.for_training, backend=self.backend)
 
-        # Evaluate selection expression
-        try:
-            mask = eval(selection, {"__builtins__": {}}, context)
-            if ak is not None and isinstance(mask, ak.Array):
-                mask = ak.to_numpy(mask)
-            return np.asarray(mask)
-        except Exception as e:
-            raise ValueError(f"Failed to evaluate selection '{selection}': {e}") from e
+    def __iter__(
+        self,
+    ) -> Iterator[tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, np.ndarray]]]:
+        shard, num_shards, wid = self._shard()
+        units = shard_units(self.files, self.load_range, shard, num_shards)
+        if not units:
+            return
+        pass_idx = 0
+        buffer: list[dict[str, Any]] = []
+        buffered = 0
+        while True:
+            rng = np.random.default_rng([self.seed, self._epoch, shard, pass_idx])
+            plan = self._fetch_plan(units, rng)
+            for reads in plan:
+                key = tuple(reads)
+                if self.in_memory and key in self._cache:
+                    arrays = self._cache[key]
+                else:
+                    arrays = self._produce(reads)
+                    if self.in_memory and arrays is not None:
+                        self._cache[key] = arrays
+                if arrays is None or len(arrays["label"]) == 0:
+                    continue
+                buffer.append(arrays)
+                buffered += len(arrays["label"])
+                if buffered >= self.batch_size:
+                    merged = _merge(buffer)
+                    if self.shuffle:
+                        merged = _take(merged, rng.permutation(len(merged["label"])))
+                    nfull = (len(merged["label"]) // self.batch_size) * self.batch_size
+                    for s in range(0, nfull, self.batch_size):
+                        yield _to_batch(_take(merged, slice(s, s + self.batch_size)))
+                    rest = _take(merged, slice(nfull, None))
+                    buffer, buffered = (
+                        ([rest], len(rest["label"])) if len(rest["label"]) else ([], 0)
+                    )
+            pass_idx += 1
+            if not self.infinite:
+                break
+        if buffered and not self.drop_last:
+            yield _to_batch(_merge(buffer))
 
-    def _build_new_variables(self, data: dict) -> dict:
-        """Compute derived variables."""
-        for name, expr in self.config.new_variables.items():
-            if name not in data:
-                context = {"np": np}
-                if ak is not None:
-                    context["ak"] = ak
-                context.update(data)
-                try:
-                    data[name] = eval(expr, {"__builtins__": {}}, context)
-                except Exception as e:
-                    raise ValueError(f"Failed to compute '{name}' = '{expr}': {e}") from e
-        return data
 
-    def _build_output(self, data: dict) -> tuple[dict, dict, dict]:
-        """Build (inputs, labels, observers) from sample data."""
-        inputs: dict[str, torch.Tensor] = {}
-        labels: dict[str, torch.Tensor] = {}
-        observers: dict[str, Any] = {}
+def _merge(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(parts) == 1:
+        return parts[0]
+    return {
+        "inputs": {k: np.concatenate([p["inputs"][k] for p in parts]) for k in parts[0]["inputs"]},
+        "label": np.concatenate([p["label"] for p in parts]),
+        "observers": {
+            k: np.concatenate([p["observers"][k] for p in parts]) for k in parts[0]["observers"]
+        },
+    }
 
-        # Process input groups
-        for name, group in self.config.inputs.items():
-            arr = Transform.apply_input_group(data, group)
-            inputs[name] = torch.from_numpy(arr)
 
-        # Process labels
-        if self.config.labels.type == "simple":
-            label_values = []
-            for v in self.config.labels.value:
-                val = data[v]
-                if ak is not None and isinstance(val, ak.Array):
-                    val = ak.to_numpy(val)
-                label_values.append(float(val))
-            label_idx = int(np.argmax(label_values))
-            labels["_label_"] = torch.tensor(label_idx, dtype=torch.long)
-        else:
-            for name, expr in self.config.labels.value.items():
-                context = {"np": np}
-                context.update(data)
-                val = eval(expr, {"__builtins__": {}}, context)
-                labels[name] = torch.tensor(val)
+def _take(arrays: dict[str, Any], idx) -> dict[str, Any]:
+    return {
+        "inputs": {k: v[idx] for k, v in arrays["inputs"].items()},
+        "label": arrays["label"][idx],
+        "observers": {k: v[idx] for k, v in arrays["observers"].items()},
+    }
 
-        # Process observers (inference only)
-        if not self.for_training:
-            for name in self.config.observers:
-                val = data.get(name)
-                if val is not None:
-                    if ak is not None and isinstance(val, ak.Array):
-                        val = ak.to_numpy(val)
-                    observers[name] = val
 
-        return inputs, labels, observers
-
-    def __len__(self) -> int:
-        """
-        Approximate length (sum of file sizes).
-
-        Note: This is approximate as selection may reduce actual count.
-        """
-        total = 0
-        for f in self.files:
-            try:
-                total += self.reader.get_num_entries(f)
-            except Exception:
-                pass
-        return total
+def _to_batch(arrays: dict[str, Any]):
+    inputs = {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in arrays["inputs"].items()}
+    return inputs, torch.from_numpy(np.ascontiguousarray(arrays["label"])), arrays["observers"]
