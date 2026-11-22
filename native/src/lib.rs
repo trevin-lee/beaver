@@ -5,10 +5,44 @@ pub mod kernels;
 pub mod metrics;
 pub mod reader;
 
+use std::sync::{Arc, Mutex};
+
+static POOL: Mutex<Option<(u32, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+
+/// Rayon pool owned by the current process.
+///
+/// rayon's global pool does not survive `fork()`: a forked child (e.g. a Linux
+/// DataLoader worker) inherits the pool's bookkeeping but none of its threads, so
+/// the first parallel call deadlocks. The pool is keyed by PID and rebuilt in
+/// a child on first use. Thread count follows RAYON_NUM_THREADS, else all cores.
+pub fn pool() -> Arc<rayon::ThreadPool> {
+    let pid = std::process::id();
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some((p, pool)) if *p == pid => pool.clone(),
+        _ => {
+            let pool = Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .thread_name(|i| format!("beaver-rayon-{i}"))
+                    .build()
+                    .expect("failed to build rayon thread pool"),
+            );
+            if let Some(old) = guard.take() {
+                // the parent's pool has no threads here; dropping it would try to
+                // signal them, so leak it instead
+                std::mem::forget(old);
+            }
+            *guard = Some((pid, pool.clone()));
+            pool
+        }
+    }
+}
+
 #[cfg(feature = "python")]
 mod python {
     use crate::expr::{Env, Instr, Val};
     use crate::kernels::{pad_and_stack_into, validate, VarParams};
+    use crate::pool;
     use crate::reader::{self, Column};
     use numpy::{IntoPyArray, PyArray1, PyArray3, PyArrayMethods, PyReadonlyArray1};
     use pyo3::exceptions::PyValueError;
@@ -79,7 +113,11 @@ mod python {
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
         let mut out = vec![0f32; nout * nvars * length];
-        py.detach(|| pad_and_stack_into(&mut out, &slices, offsets, &params, length, wrap, order));
+        py.detach(|| {
+            pool().install(|| {
+                pad_and_stack_into(&mut out, &slices, offsets, &params, length, wrap, order)
+            })
+        });
         out.into_pyarray(py).reshape([nout, nvars, length])
     }
 
@@ -100,7 +138,7 @@ mod python {
         columns: Vec<String>,
     ) -> PyResult<Vec<ColOut<'py>>> {
         let cols = py
-            .detach(|| reader::read(&slices, &columns))
+            .detach(|| pool().install(|| reader::read(&slices, &columns)))
             .map_err(PyValueError::new_err)?;
         Ok(cols
             .into_iter()
@@ -181,7 +219,7 @@ mod python {
         }
         let env = Env { structures, nrows };
         let regs = py
-            .detach(|| env.eval(&prog, &vals))
+            .detach(|| pool().install(|| env.eval(&prog, &vals)))
             .map_err(PyValueError::new_err)?;
         let mut out = Vec::with_capacity(outputs.len());
         for r in outputs {
@@ -215,7 +253,7 @@ mod python {
         if l.len() != s.len() {
             return Err(PyValueError::new_err("labels and scores differ in length"));
         }
-        Ok(py.detach(|| crate::metrics::roc_auc(l, s)))
+        Ok(py.detach(|| pool().install(|| crate::metrics::roc_auc(l, s))))
     }
 
     /// numpy.quantile with the default linear method.
@@ -228,7 +266,7 @@ mod python {
         let v = values
             .as_slice()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(py.detach(|| crate::metrics::quantiles(v, &qs)))
+        Ok(py.detach(|| pool().install(|| crate::metrics::quantiles(v, &qs))))
     }
 
     /// Background rejection 1/eps_B at signal efficiency `eff`.
@@ -241,13 +279,13 @@ mod python {
     ) -> PyResult<f64> {
         let err = |e: numpy::AsSliceError| PyValueError::new_err(e.to_string());
         let (s, b) = (sig.as_slice().map_err(err)?, bkg.as_slice().map_err(err)?);
-        Ok(py.detach(|| crate::metrics::rejection_at(s, b, eff)))
+        Ok(py.detach(|| pool().install(|| crate::metrics::rejection_at(s, b, eff))))
     }
 
-    /// Number of threads in rayon's global pool (set RAYON_NUM_THREADS to change).
+    /// Number of threads in this process's pool (set RAYON_NUM_THREADS to change).
     #[pyfunction]
     fn num_threads() -> usize {
-        rayon::current_num_threads()
+        pool().current_num_threads()
     }
 
     #[pymodule]

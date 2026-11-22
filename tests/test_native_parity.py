@@ -181,3 +181,29 @@ def test_metrics_match_numpy(seed, monkeypatch):
     np.testing.assert_allclose(
         _native.quantiles(s.astype(np.float64), [0.16, 0.5, 0.84]), ref_q, rtol=0, atol=1e-12
     )
+
+
+# -------------------------------------------------------------------------------------------- fork
+
+
+def _child_quantile(seed):
+    import beaver_native
+
+    # shuffled input: an already-sorted array lets the parallel sort return without
+    # ever touching the thread pool
+    v = np.random.default_rng(seed).permutation(200_000).astype(np.float64)
+    return beaver_native.quantiles(v, [0.5])[0]
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "fork"), reason="needs fork()")
+def test_native_works_in_forked_child():
+    """Linux DataLoader workers are forked: the native pool must not deadlock in them."""
+    import multiprocessing
+
+    import beaver_native
+
+    # start the parent's thread pool and keep it busy-capable before forking
+    beaver_native.quantiles(np.random.default_rng(0).normal(size=200_000), [0.5])
+    with multiprocessing.get_context("fork").Pool(2) as p:
+        got = p.map_async(_child_quantile, range(2)).get(timeout=60)
+    assert got == [pytest.approx(99_999.5)] * 2
