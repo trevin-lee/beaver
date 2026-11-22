@@ -6,10 +6,9 @@ import pytest
 import yaml
 
 from beaver.config import ConfigLoader
-from beaver.config.data_config import DataConfig
 from beaver.config.model_config import ModelConfig
-from beaver.config.train_config import TrainConfig
 from beaver.config.tracking_config import TrackingConfig
+from beaver.config.train_config import TrainConfig
 
 
 class TestConfigLoader:
@@ -88,10 +87,10 @@ class TestTrainConfig:
         """Test default training config values."""
         config = TrainConfig()
 
-        assert config.epochs == 100
+        assert config.epochs == 20
         assert config.batch_size == 512
-        assert config.optimizer == "adamw"
-        assert config.mixed_precision is True
+        assert config.optimizer == "ranger"
+        assert config.precision == "fp32"
 
     def test_custom_values(self) -> None:
         """Test custom training config values."""

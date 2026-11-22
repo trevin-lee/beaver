@@ -1,7 +1,5 @@
 """Tests for tracking backends."""
 
-from pathlib import Path
-
 import pytest
 
 from beaver.config.tracking_config import TrackingConfig

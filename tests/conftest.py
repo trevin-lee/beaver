@@ -1,6 +1,5 @@
 """Pytest fixtures for beaver tests."""
 
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -123,3 +122,64 @@ def clearml_test_config(tmp_config_dir: Path, sample_data_config: dict) -> Path:
         yaml.dump(config, f)
 
     return config_path
+
+
+# --------------------------------------------------------------------------- synthetic jets
+
+import awkward as ak  # noqa: E402
+import numpy as np  # noqa: E402
+
+EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
+
+
+def make_toy_jets(n: int, seed: int) -> ak.Array:
+    """Two-class toy jets: class 1 ("top") has more, wider-spread constituents."""
+    rng = np.random.default_rng(seed)
+    label = rng.integers(0, 2, n)
+    counts = np.where(label == 1, rng.integers(20, 90, n), rng.integers(5, 50, n))
+    total = counts.sum()
+    spread = np.repeat(np.where(label == 1, 0.35, 0.12), counts)
+    pt = rng.exponential(20.0, total).astype(np.float32) + 0.5
+    eta = rng.normal(0.3, spread).astype(np.float32)
+    phi = rng.normal(0.1, spread).astype(np.float32)
+    px, py, pz = pt * np.cos(phi), pt * np.sin(phi), pt * np.sinh(eta)
+    e = np.sqrt(px**2 + py**2 + pz**2).astype(np.float32)
+
+    def jag(x):
+        return ak.unflatten(ak.Array(x.astype(np.float32)), counts)
+
+    return ak.Array(
+        {
+            "part_px": jag(px),
+            "part_py": jag(py),
+            "part_pz": jag(pz),
+            "part_energy": jag(e),
+            "jet_label": label.astype(np.int8),
+        }
+    )
+
+
+@pytest.fixture(scope="session")
+def toy_files(tmp_path_factory) -> dict[str, list[str]]:
+    """Parquet files shaped like TopLandscape-prep (small row groups to exercise partial reads)."""
+    root = tmp_path_factory.mktemp("toy")
+    out: dict[str, list[str]] = {}
+    for split, nfiles, n in (("train", 3, 1200), ("val", 1, 600)):
+        out[split] = []
+        for i in range(nfiles):
+            p = root / f"{split}_{i}.parquet"
+            ak.to_parquet(make_toy_jets(n, seed=hash((split, i)) % 2**31), p, row_group_size=100)
+            out[split].append(str(p))
+    return out
+
+
+@pytest.fixture(scope="session")
+def examples_dir() -> Path:
+    return EXAMPLES
+
+
+@pytest.fixture(scope="session")
+def top_data_config():
+    from beaver.config.data_config import DataConfig
+
+    return DataConfig.from_yaml(EXAMPLES / "top_landscape" / "data.yaml")

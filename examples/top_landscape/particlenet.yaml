@@ -1,0 +1,31 @@
+# ParticleNet on top tagging, from scratch (paper recipe: Ranger, lr 1e-3, batch 512, 20 epochs).
+# Paths are for the NRP model-dev infra-datasets PVC mounted at /data.
+train:
+  epochs: 20
+  batch_size: 512
+  learning_rate: 0.001
+  optimizer: ranger
+  scheduler: flat+decay
+  precision: bf16
+  num_workers: 4
+  fetch_step: 0.05
+  in_memory: true
+  best_metric: accuracy
+  checkpoint_dir: ./runs/top_pnet
+  seed: 42
+
+data:
+  config: ./data.yaml
+  train_path: /data/TopLandscape-prep/train/data/*.parquet
+  val_path: /data/TopLandscape-prep/val/data/*.parquet
+  test_path: /data/TopLandscape-prep/test/data/*.parquet
+
+model:
+  name: particle_net
+  params:
+    conv_params: [[16, [64, 64, 64]], [16, [128, 128, 128]], [16, [256, 256, 256]]]
+    fc_params: [[256, 0.1]]
+
+tracking:
+  backend: none
+  project: efficient-transformer

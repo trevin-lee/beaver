@@ -1,0 +1,29 @@
+# ParT on JetClass (100M), paper recipe: Ranger, lr 1e-3 (scaled for global batch), batch 512/GPU,
+# 50 epochs of 10000*1024 samples, flat+decay. Launch with torchrun on N GPUs.
+train:
+  epochs: 50
+  batch_size: 512
+  learning_rate: 0.001
+  samples_per_epoch: 10240000
+  samples_per_epoch_val: 2560000
+  optimizer: ranger
+  scheduler: flat+decay
+  precision: bf16
+  num_workers: 4
+  fetch_step: 0.01
+  best_metric: accuracy
+  checkpoint_dir: ./runs/jetclass_part
+  seed: 42
+
+data:
+  config: ./data.yaml
+  train_path: /data/JetClass-prep/train/data/*.parquet
+  val_path: /data/JetClass-prep/val/data/*.parquet
+  test_path: /data/JetClass-prep/test/data/*.parquet
+
+model:
+  name: particle_transformer
+
+tracking:
+  backend: none
+  project: efficient-transformer

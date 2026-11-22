@@ -261,25 +261,23 @@ class TestDistributedTrainingIntegration:
         queue_name = os.environ.get("CLEARML_TEST_QUEUE", "default")
         Task.enqueue(task, queue_name=queue_name)
 
-        print(f"\n{'='*60}")
-        print(f"CI Integration Test - Distributed Training Task")
-        print(f"{'='*60}")
+        print(f"\n{'=' * 60}")
+        print("CI Integration Test - Distributed Training Task")
+        print(f"{'=' * 60}")
         print(f"Task ID: {task_id}")
         print(f"Task Name: {task_name}")
         print(f"Queue: {queue_name}")
-        print(f"GPUs: 2")
-        print(f"Epochs: 1")
+        print("GPUs: 2")
+        print("Epochs: 1")
         print(f"Data Path: {CI_DATA_PATH}")
-        print(f"Model: Particle Transformer (small)")
+        print("Model: Particle Transformer (small)")
         print(f"URL: {task.get_output_log_web_page()}")
-        print(f"{'='*60}\n")
+        print(f"{'=' * 60}\n")
 
         # Verify task is in queue
         assert task.status in ("pending", "queued", "in_progress", "created")
 
-    def test_config_loader_with_ci_paths(
-        self, particle_transformer_config: Path
-    ) -> None:
+    def test_config_loader_with_ci_paths(self, particle_transformer_config: Path) -> None:
         """Test that ConfigLoader correctly loads CI data paths."""
         from beaver.config import ConfigLoader
 

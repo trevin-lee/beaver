@@ -1,0 +1,66 @@
+# Top tagging (Kasieczka et al. "Landscape" dataset) from the TopLandscape-prep parquet files,
+# which only store constituent 4-vectors + jet_label. Jet kinematics and relative coordinates
+# are derived here, following particle_transformer/utils/convert_top_datasets.py.
+selection:
+
+new_variables:
+  part_mask: ak.ones_like(part_energy)
+  part_pt: np.hypot(part_px, part_py)
+  part_eta: np.arcsinh(part_pz / part_pt)
+  part_phi: np.arctan2(part_py, part_px)
+  jet_px: ak.sum(part_px, axis=1)
+  jet_py: ak.sum(part_py, axis=1)
+  jet_pz: ak.sum(part_pz, axis=1)
+  jet_energy: ak.sum(part_energy, axis=1)
+  jet_pt: np.hypot(jet_px, jet_py)
+  jet_eta: np.arcsinh(jet_pz / jet_pt)
+  jet_phi: np.arctan2(jet_py, jet_px)
+  part_deta: (part_eta - jet_eta) * np.where(jet_eta < 0, -1.0, 1.0)
+  part_dphi: (part_phi - jet_phi + np.pi) % (2 * np.pi) - np.pi
+  part_pt_log: np.log(part_pt)
+  part_e_log: np.log(part_energy)
+  part_logptrel: np.log(part_pt / jet_pt)
+  part_logerel: np.log(part_energy / jet_energy)
+  part_deltaR: np.hypot(part_deta, part_dphi)
+
+inputs:
+  pf_points:
+    length: 128
+    pad_mode: wrap
+    vars:
+      - [part_deta, null]
+      - [part_dphi, null]
+  pf_features:
+    length: 128
+    pad_mode: wrap
+    vars:
+      - [part_pt_log, 1.7, 0.7]
+      - [part_e_log, 2.0, 0.7]
+      - [part_logptrel, -4.7, 0.7]
+      - [part_logerel, -4.7, 0.7]
+      - [part_deltaR, 0.2, 4.0]
+      - [part_deta, null]
+      - [part_dphi, null]
+  pf_vectors:
+    length: 128
+    pad_mode: wrap
+    vars:
+      - [part_px, null]
+      - [part_py, null]
+      - [part_pz, null]
+      - [part_energy, null]
+  pf_mask:
+    length: 128
+    pad_mode: constant
+    vars:
+      - [part_mask, null]
+
+labels:
+  # class 0 is treated as background in rejection metrics
+  type: index
+  value: jet_label
+  names: [QCD, Top]
+
+observers:
+  - jet_pt
+  - jet_eta
