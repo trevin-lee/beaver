@@ -1,233 +1,192 @@
-"""Beaver CLI - minimal YAML-based interface."""
+"""Beaver CLI: ``beaver [train|predict|export] config.yaml``."""
 
+from __future__ import annotations
+
+import json
 import sys
 from pathlib import Path
 
+USAGE = """
+Beaver - Better Weaver for HEP ML training
 
-def main() -> int:
-    """Main entry point for beaver CLI."""
-    if len(sys.argv) < 2:
-        print_usage()
-        return 1
+Usage:
+    beaver <config.yaml>              Train (default)
+    beaver train <config.yaml>        Train
+    beaver predict <config.yaml>      Evaluate best checkpoint on test_path, write predictions
+    beaver export <config.yaml>       Export best checkpoint to ONNX
+"""
 
-    # Parse command
-    arg1 = sys.argv[1]
 
-    if arg1 in ("-h", "--help", "help"):
-        print_usage()
-        return 0
-
-    if arg1 in ("-v", "--version", "version"):
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0 if argv else 1
+    if argv[0] in ("-v", "--version", "version"):
         from beaver import __version__
 
         print(f"beaver {__version__}")
         return 0
-
-    # Commands that require a config file
-    if arg1 in ("train", "predict", "export"):
-        command = arg1
-        if len(sys.argv) < 3:
-            print(f"Error: {command} requires a config file")
-            return 1
-        config_path = Path(sys.argv[2])
-    else:
-        # Default to train if just config file is provided
-        command = "train"
-        config_path = Path(arg1)
-
+    command, rest = (
+        (argv[0], argv[1:]) if argv[0] in ("train", "predict", "export") else ("train", argv)
+    )
+    if not rest:
+        print(f"Error: {command} requires a config file")
+        return 1
+    config_path = Path(rest[0])
     if not config_path.exists():
         print(f"Error: Config file not found: {config_path}")
         return 1
-
-    # Execute command
-    if command == "train":
-        return run_train(config_path)
-    elif command == "predict":
-        return run_predict(config_path)
-    elif command == "export":
-        return run_export(config_path)
-    else:
-        print(f"Unknown command: {command}")
-        return 1
+    return {"train": run_train, "predict": run_predict, "export": run_export}[command](config_path)
 
 
-def print_usage() -> None:
-    """Print CLI usage."""
-    print("""
-Beaver - Better Weaver for HEP ML Training
+def _setup(config_path: Path, for_inference: bool = False):
+    from beaver.config import ConfigLoader
+    from beaver.models import get_model, resolve_inputs
 
-Usage:
-    beaver <config.yaml>              Train model (default)
-    beaver train <config.yaml>        Train model
-    beaver predict <config.yaml>      Run inference
-    beaver export <config.yaml>       Export to ONNX
+    config = ConfigLoader.from_yaml(config_path)
+    data_config = config.resolved_data()
+    model_cfg = config.model
+    if for_inference:
+        model_cfg = model_cfg.model_copy(
+            update={"params": {**model_cfg.params, "for_inference": True}}
+        )
+    model = get_model(model_cfg, data_config)
+    input_map = resolve_inputs(config.model, data_config.input_names)
+    return config, data_config, model, input_map
 
-Options:
-    -h, --help      Show this help
-    -v, --version   Show version
 
-Examples:
-    beaver config.yaml
-    beaver train experiments/jet_tagging.yaml
-    beaver export models/best_config.yaml
-""")
+def _datasets(config, data_config):
+    from beaver.data import BeaverDataset
+
+    t, paths = config.train, config.data_paths
+    common = dict(
+        batch_size=t.batch_size,
+        fetch_step=t.fetch_step,
+        fetch_by_files=t.fetch_by_files,
+        backend=t.backend,
+        in_memory=t.in_memory,
+        seed=t.seed or 0,
+    )
+    train_range, val_range, val_files = (0.0, 1.0), (0.0, 1.0), paths.get("val")
+    if not val_files and t.train_val_split:
+        train_range, val_range, val_files = (
+            (0.0, t.train_val_split),
+            (t.train_val_split, 1.0),
+            paths["train"],
+        )
+    train = BeaverDataset(
+        data_config, paths["train"], for_training=True, load_range=train_range, **common
+    )
+    val = None
+    if val_files:
+        val = BeaverDataset(
+            data_config,
+            val_files,
+            for_training=True,
+            shuffle=False,
+            drop_last=False,
+            load_range=val_range,
+            **common,
+        )
+    return train, val
 
 
 def run_train(config_path: Path) -> int:
-    """Run training."""
-    from beaver.config import ConfigLoader
-    from beaver.data import BeaverDataset
-    from beaver.models import get_model
+    from beaver.distributed.context import DistributedContext
     from beaver.tracking import get_tracker
     from beaver.training import Trainer
 
-    print(f"Loading config from {config_path}")
-    config = ConfigLoader.from_yaml(config_path)
-
-    # Initialize tracker
-    tracker = get_tracker(config.tracking)
-    experiment_name = config.tracking.experiment or config_path.stem
-    tracker.init(
-        project=config.tracking.project,
-        name=experiment_name,
-        tags=config.tracking.tags,
-    )
-
-    # Create model
-    print(f"Creating model: {config.model.name}")
-    model = get_model(config.model)
-
-    # Create datasets
-    data_paths = config.data_paths
-    if not data_paths.get("train"):
-        print("Error: train_path not specified in config")
+    ctx = DistributedContext.from_env()
+    config, data_config, model, input_map = _setup(config_path)
+    if not config.data_paths.get("train"):
+        print("Error: data.train_path not set")
         return 1
 
-    print(f"Loading training data from {data_paths['train']}")
-    train_dataset = BeaverDataset(
-        data_config=config.data,
-        file_pattern=data_paths["train"],
-        for_training=True,
-    )
-
-    val_dataset = None
-    if data_paths.get("val"):
-        print(f"Loading validation data from {data_paths['val']}")
-        val_dataset = BeaverDataset(
-            data_config=config.data,
-            file_pattern=data_paths["val"],
-            for_training=True,
-            shuffle=False,
+    tracker = get_tracker(config.tracking) if ctx.is_main else None
+    if tracker is not None:
+        tracker.init(
+            project=config.tracking.project,
+            name=config.tracking.experiment or config_path.stem,
+            tags=config.tracking.tags,
         )
 
-    # Create trainer and run
+    out = Path(config.train.checkpoint_dir)
+    if ctx.is_main:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "config.yaml").write_text(config_path.read_text())
+        (out / "data_config.resolved.json").write_text(data_config.model_dump_json(indent=2))
+        print(f"Model: {config.model.name} | inputs: {input_map}")
+
+    train_ds, val_ds = _datasets(config, data_config)
     trainer = Trainer(
-        model=model,
-        config=config.train,
-        tracker=tracker,
+        model, config.train, input_map, data_config.class_names, tracker=tracker, ctx=ctx
     )
-
-    print("Starting training...")
-    trainer.fit(train_dataset, val_dataset)
-
-    print("Training complete!")
+    trainer.fit(train_ds, val_ds)
+    ctx.cleanup()
     return 0
 
 
 def run_predict(config_path: Path) -> int:
-    """Run inference."""
-    import torch
-    from beaver.config import ConfigLoader
-    from beaver.data import BeaverDataset, collate_fn
-    from beaver.models import get_model
-    from beaver.training.checkpoint import CheckpointManager
-    from torch.utils.data import DataLoader
-
-    print(f"Loading config from {config_path}")
-    config = ConfigLoader.from_yaml(config_path)
-
-    # Create model
-    model = get_model(config.model)
-
-    # Load checkpoint
-    checkpoint_manager = CheckpointManager(config.train.checkpoint_dir)
-    checkpoint_manager.load(model, load_best=True)
-    model.eval()
-
-    # Determine device
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = model.to(device)
-
-    # Create test dataset
-    data_paths = config.data_paths
-    if not data_paths.get("test"):
-        print("Error: test_path not specified in config")
-        return 1
-
-    test_dataset = BeaverDataset(
-        data_config=config.data,
-        file_pattern=data_paths["test"],
-        for_training=False,
-        shuffle=False,
-    )
-
-    test_loader = DataLoader(
-        test_dataset,
-        batch_size=config.train.batch_size,
-        num_workers=config.train.num_workers,
-        collate_fn=collate_fn,
-    )
-
-    # Run inference
-    print("Running inference...")
-    all_predictions = []
-    all_labels = []
-
-    with torch.no_grad():
-        for inputs, labels, _ in test_loader:
-            inputs = {k: v.to(device) for k, v in inputs.items()}
-            x = list(inputs.values())[0]
-
-            outputs = model(x)
-            predictions = outputs.argmax(dim=1)
-
-            all_predictions.extend(predictions.cpu().numpy())
-            all_labels.extend(labels["_label_"].numpy())
-
-    # Calculate accuracy
     import numpy as np
 
-    accuracy = np.mean(np.array(all_predictions) == np.array(all_labels))
-    print(f"Test accuracy: {accuracy:.4f}")
+    from beaver.data import BeaverDataset
+    from beaver.distributed.context import DistributedContext
+    from beaver.training import Trainer
 
+    ctx = DistributedContext.from_env()
+    config, data_config, model, input_map = _setup(config_path)
+    test_path = config.data_paths.get("test")
+    if not test_path:
+        print("Error: data.test_path not set")
+        return 1
+    t = config.train
+    trainer = Trainer(
+        model, t.model_copy(update={"resume": False}), input_map, data_config.class_names, ctx=ctx
+    )
+    trainer.ckpt.load(trainer.model, checkpoint="best", device=trainer.device)
+    ds = BeaverDataset(
+        data_config,
+        test_path,
+        batch_size=t.batch_size,
+        for_training=False,
+        shuffle=False,
+        drop_last=False,
+        fetch_step=t.fetch_step,
+        backend=t.backend,
+    )
+    loss, metrics, preds = trainer.evaluate(ds)
+    if ctx.is_main:
+        import awkward as ak
+
+        out = Path(
+            config.raw.get("data", {}).get("predict_output")
+            or Path(t.checkpoint_dir) / "predict.parquet"
+        )
+        cols = {
+            f"score_{c}": np.ascontiguousarray(preds["probs"][:, i])
+            for i, c in enumerate(data_config.class_names)
+        }
+        cols["label"] = preds["label"]
+        cols.update({k: np.asarray(v) for k, v in preds["observers"].items()})
+        ak.to_parquet(ak.zip(cols, depth_limit=1), out)
+        metrics["loss"] = loss
+        (out.with_suffix(".metrics.json")).write_text(json.dumps(metrics, indent=2))
+        print(json.dumps(metrics, indent=2))
+        print(f"Predictions written to {out}")
+    ctx.cleanup()
     return 0
 
 
 def run_export(config_path: Path) -> int:
-    """Export model to ONNX."""
-    from beaver.config import ConfigLoader
     from beaver.export import OnnxExporter
-    from beaver.models import get_model
     from beaver.training.checkpoint import CheckpointManager
 
-    print(f"Loading config from {config_path}")
-    config = ConfigLoader.from_yaml(config_path)
-
-    # Create model
-    model = get_model(config.model)
-
-    # Load checkpoint
-    checkpoint_manager = CheckpointManager(config.train.checkpoint_dir)
-    checkpoint_manager.load(model, load_best=True)
-
-    # Export
-    exporter = OnnxExporter(model, config.data)
-    output_path = Path(config.train.checkpoint_dir) / "model.onnx"
-
-    print(f"Exporting to {output_path}")
-    exporter.export(output_path)
-
-    print("Export complete!")
+    config, data_config, model, input_map = _setup(config_path, for_inference=True)
+    CheckpointManager(config.train.checkpoint_dir).load(model, checkpoint="best")
+    out = Path(config.train.checkpoint_dir) / "model.onnx"
+    OnnxExporter(model, data_config, input_map).export(out)
+    print(f"Exported {out}")
     return 0
 
 

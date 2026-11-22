@@ -1,350 +1,323 @@
-"""Main trainer class."""
+"""Training loop: input binding, AMP, DDP, step-based epochs, resumable checkpoints."""
 
+from __future__ import annotations
+
+import math
+import random
+import time
 from typing import Any
 
+import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
-from beaver.config.train_config import TrainConfig
-from beaver.data.collate import collate_fn
-from beaver.distributed.context import DistributedContext
-from beaver.tracking.null_tracker import NullTracker
-from beaver.tracking.tracker import Tracker
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from .checkpoint import CheckpointManager
+from beaver.config.train_config import TrainConfig
+from beaver.distributed.context import DistributedContext
+from beaver.tracking.null_tracker import NullTracker
+from beaver.tracking.tracker import Tracker
+
+from .checkpoint import CheckpointManager, unwrap
+from .metrics import classification_metrics
+from .optim import create_optimizer
 from .scheduler import get_scheduler
+
+_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
 
 class Trainer:
-    """
-    Main trainer class for Beaver.
-
-    Handles the training loop, validation, checkpointing, and logging.
-    """
+    """Trains ``model`` whose forward arguments are bound to data groups by ``input_map``."""
 
     def __init__(
         self,
         model: nn.Module,
         config: TrainConfig,
+        input_map: dict[str, str],
+        class_names: list[str] | None = None,
         tracker: Tracker | None = None,
+        ctx: DistributedContext | None = None,
     ):
-        """
-        Initialize trainer.
-
-        Args:
-            model: Model to train
-            config: Training configuration
-            tracker: Experiment tracker (optional)
-        """
         self.config = config
+        self.input_map = dict(input_map)
+        self.class_names = class_names
         self.tracker = tracker or NullTracker()
-
-        # Setup distributed context
-        self.ctx = DistributedContext.from_env()
+        self.ctx = ctx or DistributedContext.from_env()
         self.device = self.ctx.device
 
-        # Move model to device
+        if config.seed is not None:
+            seed = config.seed + self.ctx.rank
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
+
         self.model = model.to(self.device)
-
-        # Wrap model for distributed training
+        self.optimizer = create_optimizer(
+            self.model, config.optimizer, config.learning_rate, config.weight_decay
+        )
         if self.ctx.is_distributed:
-            self.model = nn.SyncBatchNorm.convert_sync_batchnorm(self.model)
             self.model = nn.parallel.DistributedDataParallel(
-                self.model,
-                device_ids=[self.ctx.local_rank],
-                output_device=self.ctx.local_rank,
+                self.model, device_ids=[self.ctx.local_rank] if self.device.type == "cuda" else None
             )
-
-        # Compile model if requested
-        if config.compile_model and hasattr(torch, "compile"):
+        if config.compile_model:
             self.model = torch.compile(self.model)
 
-        # Checkpoint manager
-        self.checkpoint_manager = CheckpointManager(
-            checkpoint_dir=config.checkpoint_dir,
-            save_best=config.save_best,
-        )
-
-        # Setup optimizer
-        self.optimizer = self._create_optimizer()
-
-        # Gradient scaler for mixed precision
-        self.scaler = torch.cuda.amp.GradScaler() if config.mixed_precision else None
-
-        # Training state
+        self.amp_dtype = _DTYPES[config.precision]
+        self.use_amp = config.precision != "fp32"
+        self.scaler = torch.amp.GradScaler(self.device.type) if config.precision == "fp16" else None
+        self.ckpt = CheckpointManager(config.checkpoint_dir, save_best=config.save_best)
+        self.loss_fn: nn.Module = nn.CrossEntropyLoss()
+        self.scheduler = None
         self.epoch = 0
         self.global_step = 0
-        self.best_metric = float("inf")
+        self.best_metric: float | None = None
 
-    def _create_optimizer(self) -> torch.optim.Optimizer:
-        """Create optimizer from config."""
-        opt_name = self.config.optimizer.lower()
-        params = self.model.parameters()
+    # ------------------------------------------------------------------ helpers
+    def _forward(self, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
+        kwargs = {
+            arg: inputs[grp].to(self.device, non_blocking=True)
+            for arg, grp in self.input_map.items()
+        }
+        with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
+            return self.model(**kwargs)
 
-        if opt_name == "adam":
-            return torch.optim.Adam(
-                params,
-                lr=self.config.learning_rate,
-                weight_decay=self.config.weight_decay,
-            )
-        elif opt_name == "adamw":
-            return torch.optim.AdamW(
-                params,
-                lr=self.config.learning_rate,
-                weight_decay=self.config.weight_decay,
-            )
-        elif opt_name == "sgd":
-            return torch.optim.SGD(
-                params,
-                lr=self.config.learning_rate,
-                weight_decay=self.config.weight_decay,
-                momentum=0.9,
-            )
-        else:
-            raise ValueError(f"Unknown optimizer: {opt_name}")
-
-    def fit(
-        self,
-        train_dataset,
-        val_dataset=None,
-        loss_fn: nn.Module | None = None,
-    ) -> dict[str, Any]:
-        """
-        Train the model.
-
-        Args:
-            train_dataset: Training dataset
-            val_dataset: Validation dataset (optional)
-            loss_fn: Loss function (default: CrossEntropyLoss)
-
-        Returns:
-            Training history
-        """
-        # Create data loaders
-        train_loader = DataLoader(
-            train_dataset,
-            batch_size=self.config.batch_size,
-            num_workers=self.config.num_workers,
-            pin_memory=self.config.pin_memory,
-            collate_fn=collate_fn,
+    def _loader(self, dataset, persistent: bool) -> DataLoader:
+        nw = self.config.num_workers
+        return DataLoader(
+            dataset,
+            batch_size=None,
+            num_workers=nw,
+            pin_memory=self.config.pin_memory and self.device.type == "cuda",
+            persistent_workers=persistent and nw > 0,
+            prefetch_factor=self.config.prefetch_factor if nw > 0 else None,
         )
 
-        val_loader = None
-        if val_dataset is not None:
-            val_loader = DataLoader(
-                val_dataset,
-                batch_size=self.config.batch_size,
-                num_workers=self.config.num_workers,
-                pin_memory=self.config.pin_memory,
-                collate_fn=collate_fn,
-            )
+    def _steps_per_epoch(self, dataset) -> int:
+        per_step = self.config.batch_size * self.ctx.world_size
+        if self.config.samples_per_epoch:
+            return max(1, self.config.samples_per_epoch // per_step)
+        return max(1, dataset.num_entries() // per_step)
 
-        # Default loss function
-        if loss_fn is None:
-            loss_fn = nn.CrossEntropyLoss()
-        loss_fn = loss_fn.to(self.device)
+    def _all_have(self, ok: bool) -> bool:
+        """True iff every rank has a batch (keeps DDP ranks in lock-step)."""
+        if not self.ctx.is_distributed:
+            return ok
+        flag = torch.tensor([1 if ok else 0], device=self.device)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        return bool(flag.item())
 
-        # Create scheduler
-        steps_per_epoch = len(train_loader) if hasattr(train_loader, "__len__") else 1000
-        scheduler = get_scheduler(
-            optimizer=self.optimizer,
-            scheduler_type=self.config.scheduler,
-            num_epochs=self.config.epochs,
-            steps_per_epoch=steps_per_epoch,
-            warmup_steps=self.config.warmup_steps,
-            warmup_ratio=self.config.warmup_ratio,
+    def _is_better(self, value: float) -> bool:
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            return False
+        if self.best_metric is None:
+            return True
+        lower = self.config.best_metric == "loss"
+        return value < self.best_metric if lower else value > self.best_metric
+
+    # --------------------------------------------------------------------- fit
+    def fit(self, train_dataset, val_dataset=None) -> dict[str, list]:
+        cfg = self.config
+        steps_per_epoch = self._steps_per_epoch(train_dataset)
+        self.scheduler = get_scheduler(
+            self.optimizer,
+            cfg.scheduler,
+            cfg.epochs,
+            steps_per_epoch,
+            cfg.warmup_steps,
+            cfg.warmup_ratio,
         )
 
-        # Log config
+        start_epoch = 0
+        last = self.ckpt.resolve("last")
+        if cfg.resume and last.exists():
+            state = self.ckpt.load(
+                self.model,
+                self.optimizer,
+                "last",
+                self.scheduler,
+                self.scaler,
+                self.device,
+                restore_rng=True,
+            )
+            start_epoch = state["epoch"] + 1
+            self.global_step = state["global_step"] or 0
+            self.best_metric = state["best_metric"]
+            if self.ctx.is_main:
+                print(f"Resumed from {last} at epoch {start_epoch} (step {self.global_step})")
+
+        infinite = cfg.samples_per_epoch is not None
+        train_dataset.infinite = infinite
+        train_dataset.set_epoch(start_epoch)
+        train_loader = self._loader(train_dataset, persistent=infinite)
+        train_iter = iter(train_loader) if infinite else None
+
         if self.ctx.is_main:
-            self.tracker.log_params(self.config.model_dump())
+            n_params = sum(p.numel() for p in unwrap(self.model).parameters())
+            print(
+                f"Model parameters: {n_params:,} | steps/epoch: {steps_per_epoch} | world size: {self.ctx.world_size}"
+            )
+            self.tracker.log_params(
+                {**cfg.model_dump(), "num_params": n_params, "steps_per_epoch": steps_per_epoch}
+            )
 
-        # Training loop
-        history = {"train_loss": [], "val_loss": [], "val_acc": []}
-
-        for epoch in range(self.config.epochs):
+        history: dict[str, list] = {"train_loss": [], "val_loss": [], "val_metrics": []}
+        for epoch in range(start_epoch, cfg.epochs):
             self.epoch = epoch
-
-            # Train epoch
-            train_loss = self._train_epoch(train_loader, loss_fn, scheduler)
+            if not infinite:
+                train_dataset.set_epoch(epoch)
+                train_iter = iter(train_loader)
+            t0 = time.time()
+            train_loss, n_steps = self._train_epoch(
+                train_iter, steps_per_epoch if infinite else None
+            )
+            dt = time.time() - t0
             history["train_loss"].append(train_loss)
 
-            # Validate
-            val_loss = None
-            val_acc = None
-            if val_loader is not None:
-                val_loss, val_acc = self._validate(val_loader, loss_fn)
+            val_loss, metrics = None, {}
+            if val_dataset is not None:
+                val_loss, metrics, _ = self.evaluate(
+                    val_dataset, max_samples=cfg.samples_per_epoch_val
+                )
                 history["val_loss"].append(val_loss)
-                history["val_acc"].append(val_acc)
+                history["val_metrics"].append(metrics)
 
-            # Check if best
-            metric = val_loss if val_loss is not None else train_loss
-            is_best = metric < self.best_metric
+            sel = metrics.get(cfg.best_metric, val_loss) if cfg.best_metric != "loss" else val_loss
+            if sel is None:
+                sel = train_loss if cfg.best_metric == "loss" else None
+            is_best = self._is_better(sel)
             if is_best:
-                self.best_metric = metric
+                self.best_metric = sel
 
-            # Save checkpoint (main process only)
-            if self.ctx.is_main and (epoch + 1) % self.config.save_every == 0:
-                self.checkpoint_manager.save(
-                    model=self.model,
-                    optimizer=self.optimizer,
-                    epoch=epoch,
-                    metric=metric,
-                    is_best=is_best,
-                )
-
-            # Log epoch metrics
             if self.ctx.is_main:
-                self.tracker.log_metrics(
-                    {
-                        "epoch": epoch,
-                        "train/loss": train_loss,
-                        **({"val/loss": val_loss, "val/accuracy": val_acc} if val_loss else {}),
-                    },
-                    step=epoch,
+                self.ckpt.save(
+                    self.model,
+                    self.optimizer,
+                    epoch,
+                    metric=sel,
+                    is_best=is_best,
+                    scheduler=self.scheduler,
+                    scaler=self.scaler,
+                    global_step=self.global_step,
+                    best_metric=self.best_metric,
+                    save_epoch=(epoch + 1) % cfg.save_every == 0,
                 )
-
-                # Print progress
-                msg = f"Epoch {epoch + 1}/{self.config.epochs} - train_loss: {train_loss:.4f}"
+                log = {
+                    "train/loss": train_loss,
+                    "train/samples_per_sec": n_steps
+                    * cfg.batch_size
+                    * self.ctx.world_size
+                    / max(dt, 1e-9),
+                }
                 if val_loss is not None:
-                    msg += f" - val_loss: {val_loss:.4f} - val_acc: {val_acc:.4f}"
-                if is_best:
-                    msg += " *"
-                print(msg)
-
-            # Synchronize
+                    log["val/loss"] = val_loss
+                    log.update({f"val/{k}": v for k, v in metrics.items()})
+                self.tracker.log_metrics(log, step=epoch)
+                msg = f"Epoch {epoch + 1}/{cfg.epochs} train_loss={train_loss:.4f} ({log['train/samples_per_sec']:.0f} jets/s)"
+                if val_loss is not None:
+                    msg += f" val_loss={val_loss:.4f} acc={metrics.get('accuracy', float('nan')):.4f} auc={metrics.get('auc', float('nan')):.4f}"
+                print(msg + (" *" if is_best else ""), flush=True)
             self.ctx.barrier()
 
-        # Finish tracking
         if self.ctx.is_main:
             self.tracker.set_status("completed")
             self.tracker.finish()
-
         return history
 
-    def _train_epoch(
-        self,
-        train_loader: DataLoader,
-        loss_fn: nn.Module,
-        scheduler,
-    ) -> float:
-        """Run one training epoch."""
+    def _train_epoch(self, train_iter, max_steps: int | None) -> tuple[float, int]:
         self.model.train()
-        total_loss = 0.0
-        num_batches = 0
-
-        pbar = tqdm(train_loader, disable=not self.ctx.is_main, desc=f"Epoch {self.epoch + 1}")
-
-        for batch in pbar:
-            inputs, labels, _ = batch
-
-            # Move to device
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
-            label = labels["_label_"].to(self.device)
-
-            # Forward pass
-            self.optimizer.zero_grad()
-
-            with torch.cuda.amp.autocast(enabled=self.config.mixed_precision):
-                # Get first input group for model
-                x = list(inputs.values())[0]
-                v = inputs.get("pf_vectors")  # Optional 4-vectors
-                mask = inputs.get("pf_mask")  # Optional mask
-
-                output = self.model(x, v=v, mask=mask)
-                loss = loss_fn(output, label)
-
-            # Backward pass
+        total, steps = 0.0, 0
+        pbar = tqdm(
+            total=max_steps,
+            disable=not self.ctx.is_main,
+            desc=f"Epoch {self.epoch + 1}",
+            mininterval=5,
+        )
+        while max_steps is None or steps < max_steps:
+            batch = next(train_iter, None)
+            if not self._all_have(batch is not None):
+                break
+            inputs, label, _ = batch
+            label = label.to(self.device, non_blocking=True)
+            self.optimizer.zero_grad(set_to_none=True)
+            out = self._forward(inputs)
+            loss = self.loss_fn(out.float(), label)
             if self.scaler is not None:
                 self.scaler.scale(loss).backward()
-                if self.config.gradient_clip:
-                    self.scaler.unscale_(self.optimizer)
-                    torch.nn.utils.clip_grad_norm_(
-                        self.model.parameters(),
-                        self.config.gradient_clip,
-                    )
+                self.scaler.unscale_(self.optimizer)
+            else:
+                loss.backward()
+            if self.config.gradient_clip:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradient_clip)
+            if self.scaler is not None:
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
             else:
-                loss.backward()
-                if self.config.gradient_clip:
-                    torch.nn.utils.clip_grad_norm_(
-                        self.model.parameters(),
-                        self.config.gradient_clip,
-                    )
                 self.optimizer.step()
+            self.scheduler.step()
 
-            # Update scheduler
-            if scheduler is not None:
-                scheduler.step()
-
-            # Update stats
-            total_loss += loss.item()
-            num_batches += 1
+            lv = loss.item()
+            total += lv
+            steps += 1
             self.global_step += 1
-
-            # Update progress bar
-            pbar.set_postfix({"loss": loss.item()})
-
-            # Log step metrics
+            pbar.update(1)
             if self.ctx.is_main and self.global_step % self.config.log_every == 0:
-                self.tracker.log_metric("train/step_loss", loss.item(), self.global_step)
-                if scheduler is not None:
-                    self.tracker.log_metric(
-                        "train/lr", scheduler.get_last_lr()[0], self.global_step
-                    )
+                pbar.set_postfix(loss=f"{lv:.4f}", lr=f"{self.scheduler.get_last_lr()[0]:.2e}")
+                self.tracker.log_metric("train/step_loss", lv, self.global_step)
+                self.tracker.log_metric(
+                    "train/lr", self.scheduler.get_last_lr()[0], self.global_step
+                )
+        pbar.close()
+        return total / max(1, steps), steps
 
-        return total_loss / max(1, num_batches)
-
+    # ---------------------------------------------------------------- evaluate
     @torch.no_grad()
-    def _validate(
-        self,
-        val_loader: DataLoader,
-        loss_fn: nn.Module,
-    ) -> tuple[float, float]:
-        """Run validation."""
+    def evaluate(self, dataset, max_samples: int | None = None, gather: bool = True):
+        """Returns (mean loss, metrics, {"probs", "label", "observers"}) over all ranks."""
         self.model.eval()
-        total_loss = 0.0
-        correct = 0
-        total = 0
+        dataset.infinite = False
+        max_steps = None
+        if max_samples:
+            max_steps = max(1, max_samples // (self.config.batch_size * self.ctx.world_size))
+        loss_sum, n = 0.0, 0
+        probs, labels, obs = [], [], {}
+        for step, (inputs, label, observers) in enumerate(self._loader(dataset, persistent=False)):
+            if max_steps is not None and step >= max_steps:
+                break
+            label = label.to(self.device, non_blocking=True)
+            out = self._forward(inputs).float()
+            loss_sum += self.loss_fn(out, label).item() * len(label)
+            n += len(label)
+            probs.append(torch.softmax(out, dim=1).cpu().numpy())
+            labels.append(label.cpu().numpy())
+            for k, v in observers.items():
+                obs.setdefault(k, []).append(np.asarray(v))
 
-        for batch in tqdm(val_loader, disable=not self.ctx.is_main, desc="Validating"):
-            inputs, labels, _ = batch
-
-            # Move to device
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
-            label = labels["_label_"].to(self.device)
-
-            # Forward pass
-            x = list(inputs.values())[0]
-            v = inputs.get("pf_vectors")
-            mask = inputs.get("pf_mask")
-
-            output = self.model(x, v=v, mask=mask)
-            loss = loss_fn(output, label)
-
-            # Update stats
-            total_loss += loss.item() * label.size(0)
-            pred = output.argmax(dim=1)
-            correct += (pred == label).sum().item()
-            total += label.size(0)
-
-        # Aggregate across processes
-        if self.ctx.is_distributed:
-            total_loss_t = torch.tensor(total_loss, device=self.device)
-            correct_t = torch.tensor(correct, device=self.device)
-            total_t = torch.tensor(total, device=self.device)
-
-            self.ctx.all_reduce(total_loss_t)
-            self.ctx.all_reduce(correct_t)
-            self.ctx.all_reduce(total_t)
-
-            total_loss = total_loss_t.item()
-            correct = correct_t.item()
-            total = total_t.item()
-
-        avg_loss = total_loss / max(1, total)
-        accuracy = correct / max(1, total)
-
-        return avg_loss, accuracy
+        k = len(self.class_names) if self.class_names else 2
+        local = {
+            "probs": np.concatenate(probs) if probs else np.zeros((0, k), np.float32),
+            "label": np.concatenate(labels) if labels else np.zeros(0, np.int64),
+            "observers": {key: np.concatenate(v) for key, v in obs.items()},
+            "loss_sum": loss_sum,
+            "n": n,
+        }
+        if gather and self.ctx.is_distributed:
+            parts: list[Any] = [None] * self.ctx.world_size
+            dist.all_gather_object(parts, local)
+            local = {
+                "probs": np.concatenate([p["probs"] for p in parts]),
+                "label": np.concatenate([p["label"] for p in parts]),
+                "observers": {
+                    key: np.concatenate([p["observers"][key] for p in parts])
+                    for key in local["observers"]
+                },
+                "loss_sum": sum(p["loss_sum"] for p in parts),
+                "n": sum(p["n"] for p in parts),
+            }
+        mean_loss = local["loss_sum"] / max(1, local["n"])
+        metrics = (
+            classification_metrics(local["label"], local["probs"], self.class_names)
+            if local["n"]
+            else {}
+        )
+        return mean_loss, metrics, {k: local[k] for k in ("probs", "label", "observers")}

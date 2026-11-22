@@ -1,139 +1,96 @@
-"""ONNX model export."""
+"""ONNX export following weaver conventions.
 
+Inputs are named after data groups with dynamic axes ``N`` (batch) and ``n_<group>``
+(sequence length); the output ``softmax`` holds class probabilities.
+"""
+
+from __future__ import annotations
+
+import json
 from pathlib import Path
 
 import torch
 import torch.nn as nn
+
 from beaver.config.data_config import DataConfig
 
 
+class _Positional(nn.Module):
+    def __init__(self, model: nn.Module, args: list[str]):
+        super().__init__()
+        self.model = model
+        self.args = args
+
+    def forward(self, *tensors):
+        return self.model(**dict(zip(self.args, tensors, strict=True)))
+
+
 class OnnxExporter:
-    """Export PyTorch models to ONNX format."""
-
-    def __init__(self, model: nn.Module, data_config: DataConfig):
-        """
-        Initialize exporter.
-
-        Args:
-            model: Model to export
-            data_config: Data configuration (for input shapes)
-        """
+    def __init__(self, model: nn.Module, data_config: DataConfig, input_map: dict[str, str]):
+        """``model`` should be built with ``for_inference=True`` (softmax output, no trimming)."""
         self.model = model
         self.data_config = data_config
+        self.input_map = dict(input_map)
 
-    def export(
-        self,
-        output_path: str | Path,
-        opset_version: int = 15,
-        dynamic_batch: bool = True,
-    ) -> Path:
-        """
-        Export model to ONNX.
+    def dummy_inputs(self, batch_size: int = 2, length: int | None = None) -> list[torch.Tensor]:
+        tensors = []
+        for grp in self.input_map.values():
+            g = self.data_config.inputs[grp]
+            shape = (batch_size, len(g.variables)) + (
+                () if g.length is None else (length or g.length,)
+            )
+            t = torch.rand(shape) + 0.1
+            if grp.endswith("mask"):
+                t = torch.ones(shape)
+            tensors.append(t)
+        return tensors
 
-        Args:
-            output_path: Path to save ONNX model
-            opset_version: ONNX opset version
-            dynamic_batch: Whether to use dynamic batch size
-
-        Returns:
-            Path to exported model
-        """
+    def export(self, output_path: str | Path, opset_version: int = 17) -> Path:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Set model to eval mode
-        self.model.eval()
-        self.model.cpu()
-
-        # Create dummy inputs based on data config
-        dummy_inputs = self._create_dummy_inputs()
-
-        # Input/output names
-        input_names = list(dummy_inputs.keys())
-        output_names = ["logits"]
-
-        # Dynamic axes for batch dimension
-        dynamic_axes = None
-        if dynamic_batch:
-            dynamic_axes = {name: {0: "batch_size"} for name in input_names}
-            dynamic_axes["logits"] = {0: "batch_size"}
-
-        # Export
+        wrapper = _Positional(self.model.eval().cpu(), list(self.input_map)).eval()
+        names = list(self.input_map.values())
+        dynamic_axes = {"softmax": {0: "N"}}
+        for grp in names:
+            dynamic_axes[grp] = (
+                {0: "N"} if self.data_config.inputs[grp].length is None else {0: "N", 2: f"n_{grp}"}
+            )
         with torch.no_grad():
             torch.onnx.export(
-                self.model,
-                tuple(dummy_inputs.values()),
+                wrapper,
+                tuple(self.dummy_inputs()),
                 str(output_path),
-                input_names=input_names,
-                output_names=output_names,
+                input_names=names,
+                output_names=["softmax"],
                 dynamic_axes=dynamic_axes,
                 opset_version=opset_version,
-                do_constant_folding=True,
+                dynamo=False,
             )
-
-        # Save preprocessing config alongside model
-        preprocess_path = output_path.with_suffix(".json")
-        self._save_preprocessing_config(preprocess_path)
-
+        self.save_preprocess_json(output_path.with_suffix(".json"))
         return output_path
 
-    def _create_dummy_inputs(self, batch_size: int = 1) -> dict[str, torch.Tensor]:
-        """Create dummy inputs for ONNX export."""
-        inputs = {}
-
-        for name, group in self.data_config.inputs.items():
-            num_vars = len(group.variables)
-            length = group.length
-            inputs[name] = torch.randn(batch_size, num_vars, length)
-
-        return inputs
-
-    def _save_preprocessing_config(self, path: Path) -> None:
-        """Save preprocessing configuration for inference."""
-        import json
-
-        config = {
-            "inputs": {},
-            "num_classes": self.data_config.num_classes,
+    def save_preprocess_json(self, path: Path) -> None:
+        cfg = {
+            "input_names": list(self.input_map.values()),
+            "output_names": [f"softmax_{c}" for c in self.data_config.class_names],
         }
-
-        for name, group in self.data_config.inputs.items():
-            config["inputs"][name] = {
-                "variables": [
-                    {
-                        "name": var.name,
-                        "center": var.center,
-                        "scale": var.scale,
-                        "min": var.min,
-                        "max": var.max,
-                        "pad_value": var.pad_value,
+        for grp in cfg["input_names"]:
+            g = self.data_config.inputs[grp]
+            cfg[grp] = {
+                "var_names": g.variable_names,
+                "var_length": g.length,
+                "pad_mode": g.pad_mode,
+                "var_infos": {
+                    v.name: {
+                        "median": 0.0 if v.center is None else v.center,
+                        "norm_factor": 1.0 if v.center is None else v.scale,
+                        "replace_inf_value": 0,
+                        "lower_bound": -1e32 if v.center is None else v.min,
+                        "upper_bound": 1e32 if v.center is None else v.max,
+                        "pad": v.pad_value,
                     }
-                    for var in group.variables
-                ],
-                "length": group.length,
-                "pad_mode": group.pad_mode,
+                    for v in g.variables
+                },
             }
-
         with open(path, "w") as f:
-            json.dump(config, f, indent=2)
-
-
-def verify_onnx(onnx_path: str | Path) -> bool:
-    """
-    Verify ONNX model.
-
-    Args:
-        onnx_path: Path to ONNX model
-
-    Returns:
-        True if model is valid
-    """
-    try:
-        import onnx
-
-        model = onnx.load(str(onnx_path))
-        onnx.checker.check_model(model)
-        return True
-    except Exception as e:
-        print(f"ONNX verification failed: {e}")
-        return False
+            json.dump(cfg, f, indent=2)
