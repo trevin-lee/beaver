@@ -1,200 +1,151 @@
-"""ParticleNet model."""
+"""ParticleNet: jet tagging via particle clouds (dynamic-graph EdgeConv).
+
+Paper: Qu & Gouskos (2019), arXiv:1902.08570.
+
+Ported from weaver-core (MIT License, Copyright (c) 2020 Huilin Qu):
+https://github.com/hqucms/weaver-core/blob/main/weaver/nn/model/ParticleNet.py
+"""
+
+from __future__ import annotations
 
 import torch
 import torch.nn as nn
 
+from .particle_transformer import SequenceTrimmer
 from .registry import register_model
+
+
+def pairwise_distance(x: torch.Tensor) -> torch.Tensor:
+    # x: (N, C, P) -> (N, P, P) squared euclidean distance
+    inner = -2 * torch.matmul(x.transpose(2, 1), x)
+    xx = torch.sum(x**2, dim=1, keepdim=True)
+    return (xx.transpose(2, 1) + inner + xx).clamp(min=0)
+
+
+def knn(x: torch.Tensor, k: int) -> torch.Tensor:
+    # nearest k neighbours excluding self: (N, P, k)
+    return pairwise_distance(x).topk(k=k + 1, dim=-1, largest=False, sorted=True)[1][:, :, 1:]
+
+
+def get_graph_feature(x: torch.Tensor, k: int, idx: torch.Tensor) -> torch.Tensor:
+    # x: (N, C, P), idx: (N, P, k) -> (N, 2C, P, k) = [x_i, x_j - x_i]
+    batch_size, num_dims, num_points = x.size()
+    idx_base = torch.arange(0, batch_size, device=x.device).view(-1, 1, 1) * num_points
+    flat_idx = (idx + idx_base).reshape(-1)
+    fts = x.transpose(2, 1).reshape(-1, num_dims)[flat_idx, :]
+    fts = fts.view(batch_size, num_points, k, num_dims).permute(0, 3, 1, 2).contiguous()
+    xc = x.unsqueeze(-1).expand(-1, -1, -1, k)
+    return torch.cat((xc, fts - xc), dim=1)
+
+
+class EdgeConvBlock(nn.Module):
+    def __init__(self, k: int, in_feat: int, out_feats: list[int]):
+        super().__init__()
+        self.k = k
+        layers = []
+        for i, out in enumerate(out_feats):
+            layers.append(
+                nn.Sequential(
+                    nn.Conv2d(
+                        2 * in_feat if i == 0 else out_feats[i - 1], out, kernel_size=1, bias=False
+                    ),
+                    nn.BatchNorm2d(out),
+                    nn.ReLU(),
+                )
+            )
+        self.convs = nn.Sequential(*layers)
+        if in_feat == out_feats[-1]:
+            self.sc = None
+        else:
+            self.sc = nn.Sequential(
+                nn.Conv1d(in_feat, out_feats[-1], kernel_size=1, bias=False),
+                nn.BatchNorm1d(out_feats[-1]),
+            )
+        self.sc_act = nn.ReLU()
+
+    def forward(self, points: torch.Tensor, features: torch.Tensor) -> torch.Tensor:
+        idx = knn(points, self.k)
+        fts = self.convs(get_graph_feature(features, self.k, idx)).mean(dim=-1)  # (N, C_out, P)
+        sc = features if self.sc is None else self.sc(features)
+        return self.sc_act(sc + fts)
 
 
 @register_model("particle_net")
 class ParticleNet(nn.Module):
-    """
-    ParticleNet for jet tagging.
+    """ParticleNet.
 
-    Based on "ParticleNet: Jet Tagging via Particle Clouds"
-    (https://arxiv.org/abs/1902.08570)
-
-    Simplified implementation using EdgeConv blocks.
+    forward(points, features, mask=None):
+        points: (N, Cp, P) coordinates for the first kNN (e.g. deta, dphi)
+        features: (N, C, P)
+        mask: (N, 1, P), 1 for real particles
     """
+
+    default_inputs = {"points": "pf_points", "features": "pf_features", "mask": "pf_mask"}
 
     def __init__(
         self,
-        input_dim: int = 7,
-        num_classes: int = 10,
-        conv_dims: list[list[int]] | None = None,
-        fc_dims: list[int] | None = None,
-        k: int = 16,
-        dropout: float = 0.1,
-        **kwargs,
+        input_dim: int,
+        num_classes: int,
+        conv_params: list = ((16, (64, 64, 64)), (16, (128, 128, 128)), (16, (256, 256, 256))),
+        fc_params: list = ((256, 0.1),),
+        use_fusion: bool = True,
+        use_fts_bn: bool = True,
+        use_counts: bool = True,
+        trim: bool = True,
+        for_inference: bool = False,
     ):
-        """
-        Initialize ParticleNet.
-
-        Args:
-            input_dim: Input feature dimension per particle
-            num_classes: Number of output classes
-            conv_dims: EdgeConv layer dimensions [[c1, c2], [c3, c4], ...]
-            fc_dims: Classifier hidden dimensions
-            k: Number of nearest neighbors
-            dropout: Dropout probability
-        """
         super().__init__()
+        self.for_inference = for_inference
+        self.trimmer = SequenceTrimmer(enabled=trim and not for_inference)
+        self.bn_fts = nn.BatchNorm1d(input_dim) if use_fts_bn else None
+        self.use_counts = use_counts
 
-        conv_dims = conv_dims or [[64, 64, 64], [128, 128, 128], [256, 256, 256]]
-        fc_dims = fc_dims or [256]
-
-        self.k = k
-
-        # EdgeConv blocks
         self.edge_convs = nn.ModuleList()
-        current_dim = input_dim
+        for i, (k, channels) in enumerate(conv_params):
+            in_feat = input_dim if i == 0 else conv_params[i - 1][1][-1]
+            self.edge_convs.append(EdgeConvBlock(k=k, in_feat=in_feat, out_feats=list(channels)))
 
-        for layer_dims in conv_dims:
-            self.edge_convs.append(EdgeConvBlock(current_dim, layer_dims, k=k))
-            current_dim = layer_dims[-1]
-
-        # Global pooling output dimension
-        pool_dim = sum(dims[-1] for dims in conv_dims)
-
-        # Classifier
-        fc_layers = []
-        current_dim = pool_dim
-        for dim in fc_dims:
-            fc_layers.extend(
-                [
-                    nn.Linear(current_dim, dim),
-                    nn.ReLU(),
-                    nn.Dropout(dropout),
-                ]
+        self.fusion_block = None
+        in_chn = conv_params[-1][1][-1]
+        if use_fusion:
+            fusion_in = sum(c[-1] for _, c in conv_params)
+            in_chn = int(min(max((fusion_in // 128) * 128, 128), 1024))
+            self.fusion_block = nn.Sequential(
+                nn.Conv1d(fusion_in, in_chn, kernel_size=1, bias=False),
+                nn.BatchNorm1d(in_chn),
+                nn.ReLU(),
             )
-            current_dim = dim
-        fc_layers.append(nn.Linear(current_dim, num_classes))
-        self.fc = nn.Sequential(*fc_layers)
+
+        fcs: list[nn.Module] = []
+        for channels, drop_rate in fc_params:
+            fcs.append(nn.Sequential(nn.Linear(in_chn, channels), nn.ReLU(), nn.Dropout(drop_rate)))
+            in_chn = channels
+        fcs.append(nn.Linear(in_chn, num_classes))
+        self.fc = nn.Sequential(*fcs)
+        # large shift pushes padded points out of every kNN neighbourhood
+        self.coord_shift = 1e9
 
     def forward(
-        self,
-        x: torch.Tensor,
-        v: torch.Tensor | None = None,
-        mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """
-        Forward pass.
+        self, points: torch.Tensor, features: torch.Tensor, mask: torch.Tensor | None = None
+    ):
+        with torch.no_grad():
+            points, features, mask = self.trimmer(points, features, mask)
+            padding_mask = ~mask  # (N, 1, P)
+            counts = mask.float().sum(dim=-1).clamp(min=1)
 
-        Args:
-            x: Particle features of shape (batch, features, seq_len)
-            v: Not used (for API compatibility)
-            mask: Padding mask of shape (batch, 1, seq_len) or (batch, seq_len)
+        fts = self.bn_fts(features) if self.bn_fts is not None else features
+        fts = fts.masked_fill(padding_mask, 0)
+        coord_shift = self.coord_shift if fts.dtype == torch.float32 else 99.0
+        outputs = []
+        for i, conv in enumerate(self.edge_convs):
+            pts = (points if i == 0 else fts).masked_fill(padding_mask, coord_shift)
+            fts = conv(pts, fts).masked_fill(padding_mask, 0)
+            outputs.append(fts)
+        if self.fusion_block is not None:
+            fts = self.fusion_block(torch.cat(outputs, dim=1)).masked_fill(padding_mask, 0)
 
-        Returns:
-            Class logits of shape (batch, num_classes)
-        """
-        # x: (batch, features, num_particles)
-        features = []
-
-        for edge_conv in self.edge_convs:
-            x = edge_conv(x)
-            features.append(x)
-
-        # Global average pooling over particles
-        if mask is not None:
-            if mask.dim() == 2:
-                mask = mask.unsqueeze(1)
-            pooled = []
-            for feat in features:
-                # Mask and average
-                masked_feat = feat * mask
-                pooled.append(masked_feat.sum(dim=-1) / mask.sum(dim=-1).clamp(min=1))
-        else:
-            pooled = [feat.mean(dim=-1) for feat in features]
-
-        # Concatenate all scales
-        x = torch.cat(pooled, dim=1)
-
-        return self.fc(x)
-
-
-class EdgeConvBlock(nn.Module):
-    """EdgeConv block for ParticleNet."""
-
-    def __init__(self, input_dim: int, layer_dims: list[int], k: int = 16):
-        """
-        Initialize EdgeConv block.
-
-        Args:
-            input_dim: Input feature dimension
-            layer_dims: MLP dimensions
-            k: Number of nearest neighbors
-        """
-        super().__init__()
-
-        self.k = k
-
-        # Edge feature MLP
-        layers = []
-        current_dim = input_dim * 2  # Concatenate center and neighbor features
-        for dim in layer_dims:
-            layers.extend(
-                [
-                    nn.Conv2d(current_dim, dim, 1),
-                    nn.BatchNorm2d(dim),
-                    nn.ReLU(),
-                ]
-            )
-            current_dim = dim
-        self.mlp = nn.Sequential(*layers)
-
-        # Shortcut
-        self.shortcut = (
-            nn.Sequential(
-                nn.Conv1d(input_dim, layer_dims[-1], 1),
-                nn.BatchNorm1d(layer_dims[-1]),
-            )
-            if input_dim != layer_dims[-1]
-            else nn.Identity()
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Forward pass.
-
-        Args:
-            x: Features of shape (batch, features, num_particles)
-
-        Returns:
-            Output features of shape (batch, out_features, num_particles)
-        """
-        batch_size, num_features, num_particles = x.shape
-
-        # Find k nearest neighbors based on spatial coordinates (first 2-3 features)
-        # For simplicity, use first 2 features as spatial coordinates
-        coords = x[:, :2, :].transpose(1, 2)  # (batch, num_particles, 2)
-
-        # Compute pairwise distances
-        dist = torch.cdist(coords, coords)  # (batch, num_particles, num_particles)
-
-        # Get k nearest neighbors (excluding self)
-        _, idx = dist.topk(self.k + 1, dim=-1, largest=False)
-        idx = idx[:, :, 1:]  # Remove self, shape: (batch, num_particles, k)
-
-        # Gather neighbor features
-        idx_expanded = idx.unsqueeze(1).expand(-1, num_features, -1, -1)
-        neighbors = torch.gather(
-            x.unsqueeze(-1).expand(-1, -1, -1, num_particles),
-            dim=2,
-            index=idx_expanded,
-        )  # (batch, features, num_particles, k)
-
-        # Edge features: concatenate center and (neighbor - center)
-        x_center = x.unsqueeze(-1).expand(-1, -1, -1, self.k)
-        edge_features = torch.cat([x_center, neighbors - x_center], dim=1)
-
-        # Apply MLP
-        edge_features = self.mlp(edge_features)
-
-        # Aggregate (max pooling over neighbors)
-        x_out = edge_features.max(dim=-1)[0]
-
-        # Add shortcut
-        x_out = x_out + self.shortcut(x)
-
-        return x_out
+        x = fts.sum(dim=-1) / counts if self.use_counts else fts.mean(dim=-1)
+        out = self.fc(x)
+        if self.for_inference:
+            out = torch.softmax(out, dim=1)
+        return out
