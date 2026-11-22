@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "ruff>=0.6"
+      - run: ruff check src tests benchmarks
+      - run: ruff format --check src tests benchmarks
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+      - run: cargo fmt --check
+        working-directory: native
+      - run: cargo clippy --release --features python -- -D warnings
+        working-directory: native
+
+  rust:
+    name: rust kernels (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+      - run: cargo test --release
+        working-directory: native
+
+  python:
+    name: py${{ matrix.python }} ${{ matrix.os }} backend=${{ matrix.backend }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.10", backend: python }
+          - { os: ubuntu-latest, python: "3.10", backend: rust }
+          - { os: ubuntu-latest, python: "3.12", backend: python }
+          - { os: ubuntu-latest, python: "3.12", backend: rust }
+          - { os: macos-latest, python: "3.12", backend: rust }
+    runs-on: ${{ matrix.os }}
+    env:
+      BEAVER_BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install CPU PyTorch
+        if: runner.os == 'Linux'
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Install beaver
+        run: pip install -e ".[dev,onnx]" onnxscript
+      - name: Install Rust toolchain
+        if: matrix.backend == 'rust'
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.backend == 'rust'
+        with:
+          workspaces: native
+      - name: Build and install beaver-native
+        if: matrix.backend == 'rust'
+        run: pip install ./native
+      - name: Check backend
+        run: python -c "from beaver.data import resolve_backend, available_backends; print(available_backends()); assert resolve_backend() == '${{ matrix.backend }}'"
+      - name: Test
+        run: pytest tests -q --ignore=tests/test_clearml_integration.py
+
+  benchmark:
+    needs: python
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e . ./native
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Benchmark data pipeline (python vs rust)
+        run: |
+          {
+            echo '### Data pipeline benchmark (200k JetClass-shaped jets, one process)'
+            echo '```'
+            python benchmarks/bench_pipeline.py --jets 200000 --backend python
+            python benchmarks/bench_pipeline.py --jets 200000 --backend rust
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  wheels:
+    name: beaver-native wheel (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: native
+          args: --release --out dist --interpreter 3.10 3.11 3.12
+          manylinux: auto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beaver-native-${{ matrix.os }}
+          path: native/dist
