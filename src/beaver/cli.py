@@ -1,4 +1,8 @@
-"""Beaver CLI: ``beaver [train|predict|export] config.yaml``."""
+"""Beaver CLI.
+
+``beaver --data-train ... --network-config ...``  weaver's command line, unchanged (beaver.train)
+``beaver train|predict|export config.yaml``      beaver's YAML mode
+"""
 
 from __future__ import annotations
 
@@ -7,29 +11,42 @@ import sys
 from pathlib import Path
 
 USAGE = """
-Beaver - Better Weaver for HEP ML training
-
-Usage:
-    beaver <config.yaml>              Train (default)
+beaver YAML mode:
     beaver train <config.yaml>        Train
     beaver predict <config.yaml>      Evaluate best checkpoint on test_path, write predictions
     beaver export <config.yaml>       Export best checkpoint to ONNX
+
+Every other invocation takes weaver's arguments (beaver --help lists them), e.g.
+    beaver --data-train 'data/*.parquet' --data-config data.yaml --network-config net.py ...
 """
+
+YAML_COMMANDS = ("train", "predict", "export")
+
+
+def _is_yaml_mode(argv: list[str]) -> bool:
+    if len(argv) == 1 and argv[0].endswith((".yaml", ".yml")):
+        return True
+    return len(argv) >= 1 and argv[0] in YAML_COMMANDS
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] in ("-h", "--help", "help"):
-        print(USAGE)
-        return 0 if argv else 1
-    if argv[0] in ("-v", "--version", "version"):
+    if argv and argv[0] in ("-v", "--version", "version"):
         from beaver import __version__
 
         print(f"beaver {__version__}")
         return 0
-    command, rest = (
-        (argv[0], argv[1:]) if argv[0] in ("train", "predict", "export") else ("train", argv)
-    )
+    if argv and argv[0] == "yaml-help":
+        print(USAGE)
+        return 0
+    if not _is_yaml_mode(argv):
+        # weaver mode: same arguments and behaviour as the `weaver` command
+        from beaver import train as weaver_mode
+
+        sys.argv = [sys.argv[0], *argv]
+        weaver_mode.main()
+        return 0
+    command, rest = (argv[0], argv[1:]) if argv[0] in YAML_COMMANDS else ("train", argv)
     if not rest:
         print(f"Error: {command} requires a config file")
         return 1

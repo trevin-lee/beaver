@@ -75,6 +75,10 @@ extend-exclude = [
     "src/beaver/utils/import_tools.py",
     "src/beaver/utils/nn/optimizer/*.py",
     "src/beaver/utils/nn/metrics.py",
+    "src/beaver/utils/nn/tools.py",
+    "src/beaver/utils/lr_finder.py",
+    "src/beaver/utils/flops_counter.py",
+    "src/beaver/utils/convert_to_parquet.py",
     "src/beaver/utils/data/*.py",
 ]
 
@@ -96,3 +100,4 @@ addopts = "-q"
 "tests/*" = ["B905", "E731"]
 # derived from weaver's dataset.py: keep its style so upstream diffs stay readable
 "src/beaver/utils/dataset.py" = ["UP031", "B905", "E501"]
+"src/beaver/train.py" = ["UP031", "B007", "B905", "E501"]
