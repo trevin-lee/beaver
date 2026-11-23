@@ -1,6 +1,7 @@
 # Vendored from weaver-core 0.5.5 (79f4316), weaver/utils/nn/tools.py
 # MIT License, Copyright (c) 2020 Huilin Qu. https://github.com/hqucms/weaver-core
-# Only import paths are changed (weaver -> beaver); keep in sync with upstream.
+# Only import paths are changed (weaver -> beaver), plus fixes marked `beaver fix`; keep in sync
+# with upstream.
 
 import numpy as np
 import awkward as ak
@@ -210,7 +211,8 @@ def train_classification(
     _logger.info('Train AvgLoss: %.5f, AvgAcc: %.5f' % (total_loss / num_batches, total_correct / count))
     _logger.info('Train class distribution: \n    %s', str(sorted(label_counter.items())))
     _logger.info('Max Grad Norm: %.5f' % (grad_norm_max_val, ))
-    _logger.info('Max CUDA memory: %.1f MB' % (torch.cuda.max_memory_allocated(dev) / 1024.**2,))
+    if torch.device(dev).type == 'cuda':  # beaver fix: weaver raises on CPU runs when CUDA is present
+        _logger.info('Max CUDA memory: %.1f MB' % (torch.cuda.max_memory_allocated(dev) / 1024.**2,))
 
     if tb_helper:
         tb_helper.write_scalars([
@@ -480,7 +482,8 @@ def train_regression(
     _logger.info('Train AvgLoss: %.5f, AvgMSE: %.5f, AvgMAE: %.5f' %
                  (total_loss / num_batches, sum_sqr_err / count, sum_abs_err / count))
     _logger.info('Max Grad Norm: %.5f' % (grad_norm_max_val, ))
-    _logger.info('Max CUDA memory: %.1f MB' % (torch.cuda.max_memory_allocated(dev) / 1024.**2,))
+    if torch.device(dev).type == 'cuda':  # beaver fix: weaver raises on CPU runs when CUDA is present
+        _logger.info('Max CUDA memory: %.1f MB' % (torch.cuda.max_memory_allocated(dev) / 1024.**2,))
 
     if tb_helper:
         tb_helper.write_scalars([

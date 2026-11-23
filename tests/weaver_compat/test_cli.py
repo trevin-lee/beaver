@@ -51,7 +51,9 @@ SMALL_PART = [
 
 
 def run(prog, args, cwd):
-    env = {**os.environ, "PYTHONPATH": str(ROOT)}
+    # CPU comparison; hide GPUs because weaver crashes on CPU runs when CUDA is present
+    # (torch.cuda.max_memory_allocated(cpu) after each epoch; beaver fixes that)
+    env = {**os.environ, "PYTHONPATH": str(ROOT), "CUDA_VISIBLE_DEVICES": ""}
     proc = subprocess.run(
         [sys.executable, "-c", RUNNER.format(prog=prog, args=args)],
         cwd=cwd,
