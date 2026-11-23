@@ -287,6 +287,20 @@ def _make_loader(dataset, batch_size, drop_last, **kwargs):
     return DataLoader(dataset, batch_size=batch_size, drop_last=drop_last, **kwargs)
 
 
+def _leave_distributed(local_rank):
+    """Before testing, after a distributed run: returns True on the ranks that should stop.
+
+    beaver fix: weaver sends ranks != 0 home and tests on rank 0 alone, but its evaluate functions
+    all_gather every batch while the process group is still initialized, so rank 0 waits for ranks
+    that have exited until NCCL times out (DDP_NGPUS>1 ./train_JetClass.sh trains, then crashes
+    without predictions). Leaving the group on every rank first makes rank 0's test run local.
+    """
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
+    return local_rank != 0
+
+
 def train_load(args):
     """
     Loads the training data.
@@ -1217,8 +1231,8 @@ def _main(args):
                 )
                 if args.model_prefix and (args.backend is None or local_rank == 0):
                     dirname = os.path.dirname(args.model_prefix)
-                    if dirname and not os.path.exists(dirname):
-                        os.makedirs(dirname)
+                    if dirname:
+                        os.makedirs(dirname, exist_ok=True)
                     prev_ckpts = (
                         glob.glob(args.model_prefix + "_epoch-*.pt") if args.auto_clean else []
                     )
@@ -1275,7 +1289,7 @@ def _main(args):
                 )
 
     if "test" in args.run_mode and args.data_test:
-        if args.backend is not None and local_rank != 0:
+        if args.backend is not None and _leave_distributed(local_rank):
             return
         if training_mode:
             del train_loader, val_loader

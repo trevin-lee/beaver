@@ -1,6 +1,7 @@
 # Vendored from weaver-core 0.5.5 (79f4316), weaver/utils/logger.py
 # MIT License, Copyright (c) 2020 Huilin Qu. https://github.com/hqucms/weaver-core
-# Only import paths are changed (weaver -> beaver); keep in sync with upstream.
+# Only import paths are changed (weaver -> beaver), plus fixes marked `beaver fix`; keep in sync
+# with upstream.
 
 import logging
 import sys
@@ -18,8 +19,8 @@ def _configLogger(name, stdout=sys.stdout, filename=None, loglevel=logging.INFO)
         logger.addHandler(console)
     if filename:
         dirname = os.path.dirname(filename)
-        if dirname and not os.path.exists(dirname):
-            os.makedirs(dirname)
+        if dirname:  # beaver fix: DDP ranks race to create the log directory (FileExistsError)
+            os.makedirs(dirname, exist_ok=True)
         logfile = logging.FileHandler(filename)
         logfile.setLevel(loglevel)
         logfile.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s"))
