@@ -86,3 +86,14 @@ def test_forked_worker_opens_its_own_handles(root_files, monkeypatch):
     p.join(30)
     assert n_inherited == len(root_files)  # inherited the dict...
     assert child == parent  # ...but reopened in the child (pid check) and read the same
+
+
+def test_kept_open_files_hold_no_arrays(root_files):
+    # weaver closes the file after each read; a kept-open file must not keep what it returned
+    # (uproot's default array cache would hold up to 100 MB per file, i.e. ~100 GB over JetClass)
+    for start in (0.0, 0.25, 0.5):
+        for f in root_files:
+            fileio._read_root(f, BRANCHES, load_range=(start, start + 0.25))
+    for f, tree, _ in fileio._OPEN_TREES.values():
+        assert f.file.array_cache is None
+        assert tree.file.array_cache is None

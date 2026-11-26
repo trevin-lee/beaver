@@ -80,7 +80,9 @@ def _open_tree(filepath, treename):
     if entry is not None:
         _OPEN_TREES.move_to_end(key)
         return entry
-    f = uproot.open(filepath)
+    # no array cache: uproot's default keeps up to 100 MB of already-returned arrays per open file,
+    # which weaver never sees (it closes the file) but would grow to ~100 MB x files per worker here
+    f = uproot.open(filepath, array_cache=None)
     try:
         tree = f[treename if treename is not None else _find_treename(f, filepath)]
     except Exception:
