@@ -291,3 +291,28 @@ def test_auto_standardization_and_reweighting(batched, files, tmp_path):
     auto_b = list(Path(cb).parent.glob("*.auto.yaml"))
     assert len(auto_w) == len(auto_b) == 1 and auto_w[0].name == auto_b[0].name
     assert yaml.safe_load(auto_w[0].read_text()) == yaml.safe_load(auto_b[0].read_text())
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_same_batches_from_root_files_across_fetches(workers, tmp_path_factory, tmp_path):
+    """JetClass is ROOT: beaver keeps the files open across fetches and must still match weaver."""
+    import uproot
+
+    d = tmp_path_factory.mktemp("jcroot")
+    files = []
+    for i, n in enumerate([2500, 1700, 3100, 2200]):
+        pq = d / f"jc_{i}.parquet"
+        make_jetclass_file(pq, n, seed=i)
+        table = ak.from_parquet(pq)
+        with uproot.recreate(d / f"jc_{i}.root") as f:
+            # a classic TTree like JetClass's (uproot >= 5.7 writes an RNTuple for f["tree"] = ...)
+            tree = f.mktree("tree", {k: table[k].type.content for k in table.fields})
+            tree.extend({k: table[k] for k in table.fields})
+        files.append(str(d / f"jc_{i}.root"))
+    kw = dict(for_training=True, load_range_and_fraction=((0, 0.8), 1, 1), fetch_step=0.1)
+    ref = batches("weaver", config_copy(tmp_path, "w"), files, workers=workers, n=1000, **kw)
+    new = batches(
+        "beaver", config_copy(tmp_path, "b"), files, batched=True, workers=workers, n=1000, **kw
+    )
+    assert len(ref) > 10  # 8 fetches
+    assert_same(ref, new)

@@ -1,7 +1,9 @@
 # Vendored from weaver-core 0.5.5 (79f4316), weaver/utils/data/fileio.py
 # MIT License, Copyright (c) 2020 Huilin Qu. https://github.com/hqucms/weaver-core
-# Only import paths are changed (weaver -> beaver); keep in sync with upstream.
+# Only import paths are changed (weaver -> beaver), plus changes marked `beaver`; keep in sync with
+# upstream.
 
+import collections
 import math
 import os
 import awkward as ak
@@ -26,7 +28,98 @@ def _read_hdf5(filepath, branches, load_range=None):
     return ak.Array(outputs)
 
 
+# beaver: keep ROOT files open between fetches. A fetch reads a small slice of every file
+# (--fetch-step 0.01 reopens each file 100 times per pass), and reopening re-parses the file and
+# TTree metadata each time; on JetClass that was over half of the read time. Handles are per
+# process (DataLoader workers open their own) and capped below the open-file limit (LRU).
+# BEAVER_KEEP_FILES_OPEN=0 restores weaver's open-per-fetch behaviour. Same rows, same arrays.
+_OPEN_TREES = collections.OrderedDict()  # (path, treename) -> [file, tree, {branches: names}]
+_OPEN_TREES_PID = None
+
+
+def _keep_files_open():
+    return os.environ.get("BEAVER_KEEP_FILES_OPEN", "1") != "0"
+
+
+def _max_open_files():
+    """Half the open-file limit (raising the soft limit toward the hard one, as macOS starts at 256)."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 8192 if hard == resource.RLIM_INFINITY else min(hard, 8192)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            soft = want
+        if soft == resource.RLIM_INFINITY:
+            soft = 8192
+    except Exception:
+        soft = 1024
+    return max(8, min(4096, soft // 2))
+
+
+def _find_treename(f, filepath):
+    treenames = set([k.split(";")[0] for k, v in f.items() if getattr(v, "classname", "") == "TTree"])
+    if len(treenames) == 1:
+        return treenames.pop()
+    raise RuntimeError(
+        "Need to specify `treename` as more than one trees are found in file %s: %s"
+        % (filepath, str(treenames))
+    )
+
+
+def _open_tree(filepath, treename):
+    global _OPEN_TREES_PID
+    import uproot
+
+    if _OPEN_TREES_PID != os.getpid():  # forked: the parent's handles are not ours to reuse
+        _OPEN_TREES.clear()
+        _OPEN_TREES_PID = os.getpid()
+    key = (filepath, treename)
+    entry = _OPEN_TREES.get(key)
+    if entry is not None:
+        _OPEN_TREES.move_to_end(key)
+        return entry
+    f = uproot.open(filepath)
+    try:
+        tree = f[treename if treename is not None else _find_treename(f, filepath)]
+    except Exception:
+        f.close()
+        raise
+    entry = _OPEN_TREES[key] = [f, tree, {}]
+    while len(_OPEN_TREES) > _max_open_files():
+        _OPEN_TREES.popitem(last=False)[1][0].close()
+    return entry
+
+
+def _exact_branch_names(entry, branches):
+    """The names `filter_name=branches` selects, resolved once per tree: reading them by exact
+    name skips uproot's pattern matching on every call. None when that is not equivalent."""
+    key = tuple(branches)
+    if key not in entry[2]:
+        names = entry[1].keys(filter_name=branches)
+        flat = all(n.isidentifier() for n in names)
+        entry[2][key] = list(names) if flat else None
+    return entry[2][key]
+
+
 def _read_root(filepath, branches, load_range=None, treename=None, branch_magic=None):
+    if branch_magic is None and _keep_files_open():
+        entry = _open_tree(filepath, treename)
+        tree = entry[1]
+        if load_range is not None:
+            start = math.trunc(load_range[0] * tree.num_entries)
+            stop = max(start + 1, math.trunc(load_range[1] * tree.num_entries))
+        else:
+            start, stop = None, None
+        names = _exact_branch_names(entry, branches)
+        if names is not None:
+            return tree.arrays(names, entry_start=start, entry_stop=stop)
+        return tree.arrays(filter_name=branches, entry_start=start, entry_stop=stop)
+    return _read_root_reopen(filepath, branches, load_range, treename, branch_magic)
+
+
+def _read_root_reopen(filepath, branches, load_range=None, treename=None, branch_magic=None):
     import uproot
 
     with uproot.open(filepath) as f:
