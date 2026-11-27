@@ -89,6 +89,14 @@ jobs:
         run: pip install ./native
       - name: Check backend
         run: python -c "from beaver.data import resolve_backend, available_backends; print(available_backends()); assert resolve_backend() == '${{ matrix.backend }}'"
+      - name: beaver-only environment for the drop-in workflow tests (none of weaver-core's dependencies)
+        run: |
+          python -m venv "$RUNNER_TEMP/beaver-only"
+          P="$RUNNER_TEMP/beaver-only/bin/python"
+          if [ "$RUNNER_OS" = Linux ]; then "$P" -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu; fi
+          "$P" -m pip install -q -e ".[onnx]" onnxscript
+          if [ "${{ matrix.backend }}" = rust ]; then "$P" -m pip install -q ./native; fi
+          echo "BEAVER_PYTHON=$P" >> "$GITHUB_ENV"
       - name: Install weaver-core and particle_transformer (compatibility reference)
         run: |
           pip install "weaver-core==0.5.5"
@@ -98,7 +106,7 @@ jobs:
       - name: Test
         env:
           BEAVER_COMPAT_REQUIRED: "1"
-        run: pytest tests -q --ignore=tests/test_clearml_integration.py
+        run: pytest tests -q -n auto --ignore=tests/test_clearml_integration.py
 
   benchmark:
     needs: python

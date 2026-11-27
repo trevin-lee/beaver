@@ -32,7 +32,12 @@ np.random.seed(0)
 torch.manual_seed(0)
 torch.use_deterministic_algorithms(True)
 torch.set_num_threads(1)
-torch.backends.mps.is_available = lambda: False  # weaver picks MPS on a Mac when --gpus ''
+# weaver picks MPS on a Mac when --gpus ''; keep __wrapped__, which torch._dynamo reads
+_mps = torch.backends.mps.is_available
+def _no_mps():
+    return False
+_no_mps.__wrapped__ = getattr(_mps, '__wrapped__', _mps)
+torch.backends.mps.is_available = _no_mps
 sys.argv = [{prog!r}] + {args!r}
 if {prog!r} == "weaver":
     from weaver.train import main

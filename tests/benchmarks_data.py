@@ -54,3 +54,39 @@ def make_jetclass_file(path: Path, n: int, seed: int = 0) -> None:
     for i, name in enumerate(LABELS):
         cols[name] = (lab == i).astype(np.float32)
     ak.to_parquet(ak.Array(cols), path, row_group_size=10_000)
+
+
+def make_jetclass_root(path: Path, n: int, seed: int = 0, treename: str = "tree") -> None:
+    """The same jets as `make_jetclass_file(path.with_suffix(".parquet"), n, seed)`, as a TTree
+    (`treename` may include a directory, e.g. "mmtree/tree")."""
+    import uproot
+
+    table = _jets(path, n, seed)
+    with uproot.recreate(path) as f:
+        # a classic TTree like JetClass's (uproot >= 5.7 writes an RNTuple for f["tree"] = ...)
+        tree = f.mktree(treename, {k: table[k].type.content for k in table.fields})
+        tree.extend({k: table[k] for k in table.fields})
+
+
+def make_jetclass_h5(path: Path, n: int, seed: int = 0, length: int = 128) -> None:
+    """The same jets as an HDF5 file of fixed-length arrays (how weaver's HDF5 users store them):
+    particle variables zero-padded to `length`, plus `part_mask`."""
+    import tables
+
+    table = _jets(path, n, seed)
+    with tables.open_file(str(path), "w") as f:
+        for k in table.fields:
+            col = table[k]
+            if col.ndim == 2:
+                col = ak.fill_none(ak.pad_none(col, length, clip=True), 0)
+            f.create_array(f.root, k, ak.to_numpy(col).astype(np.float32))
+        mask = ak.fill_none(ak.pad_none(ak.ones_like(table["part_px"]), length, clip=True), 0)
+        f.create_array(f.root, "part_mask", ak.to_numpy(mask).astype(np.float32))
+
+
+
+def _jets(path, n, seed):
+    pq = Path(path).with_suffix(".parquet")
+    if not pq.exists():
+        make_jetclass_file(pq, n, seed=seed)
+    return ak.from_parquet(pq)
