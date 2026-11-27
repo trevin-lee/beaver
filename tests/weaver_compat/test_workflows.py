@@ -77,7 +77,7 @@ PART_SMALL = ["--network-option", "num_layers", "1", "--network-option", "num_cl
               "--network-option", "num_heads", "2"]  # fmt: skip
 
 # a regression network as users write them: weaver's logger, custom loss, scalar output
-REGRESSION_NET = '''
+REGRESSION_NET = """
 import torch
 import torch.nn as nn
 from weaver.utils.logger import _logger
@@ -115,11 +115,11 @@ class LogCoshLoss(torch.nn.L1Loss):
 
 def get_loss(data_config, **kwargs):
     return LogCoshLoss()
-'''
+"""
 
 # the network-file hooks: own optimizer/scheduler (init_opt) and own train/evaluate functions
 # wrapping weaver's (get_train_fn / get_evaluate_fn), on top of ParT's PFN example
-HOOKS = '''
+HOOKS = """
 
 import functools
 from weaver.utils.nn.tools import train_classification, evaluate_classification
@@ -143,21 +143,21 @@ def get_train_fn(data_config, **kwargs):
 
 def get_evaluate_fn(data_config, **kwargs):
     return evaluate_classification
-'''
+"""
 
-CUSTOM_FUNCTIONS = '''
+CUSTOM_FUNCTIONS = """
 import numpy as np
 
 
 def log_pt_over(px, py, scale):
     return np.log(np.hypot(px, py) / scale)
-'''
+"""
 
-TB_CUSTOM_FN = '''
+TB_CUSTOM_FN = """
 def get_tensorboard_custom_fn(tb_writer, model_output, model, epoch, i_batch, mode):
     if epoch is not None and i_batch >= 0:  # epoch is None in the test phase
         tb_writer.add_scalar(f"custom/{mode}_mean_output", model_output.float().mean().item(), 1000 * epoch + i_batch)
-'''
+"""
 
 
 def config_variant(name):
@@ -170,7 +170,9 @@ def config_variant(name):
             text = re.sub(rf"\[{v}, [^\]]*\]", v, text)
         return text
     if name == "reweight":  # flat reweighting in (sdmass, eta), all classes
-        return text + """
+        return (
+            text
+            + """
 weights:
    use_precomputed_weights: false
    reweight_method: flat
@@ -182,13 +184,18 @@ weights:
    reweight_threshold: 0
    reweight_discard_under_overflow: true
 """
+        )
     if name == "selection":  # the operators and block scalars users write
         return text.replace(
             "selection:\n",
             "selection: >-\n   (jet_sdmass > 20) & ~(jet_nparticles < 10) | (np.abs(jet_eta) > 2.5)\n"
             "test_time_selection: >-\n   ((jet_nparticles % 2) == 0) | (jet_eta < 1.5)\n", 1)  # fmt: skip
-    if name == "rich":  # new_variables built from the awkward/numpy functions seen in users' configs
-        text = text.replace("   part_d0: np.tanh(part_d0val)\n", """   part_d0: np.tanh(part_d0val)
+    if (
+        name == "rich"
+    ):  # new_variables built from the awkward/numpy functions seen in users' configs
+        text = text.replace(
+            "   part_d0: np.tanh(part_d0val)\n",
+            """   part_d0: np.tanh(part_d0val)
    part_ptrank: ak.argsort(ak.argsort(-part_pt, axis=1), axis=1)
    part_isCharged: ak.where(part_charge != 0, 1, 0)
    part_ptclip: np.maximum(part_pt, 1.0)
@@ -196,23 +203,34 @@ weights:
    jet_leadpt: ak.fill_none(ak.firsts(part_pt), 0)
    jet_ptbin: np.searchsorted(np.array([10., 20., 40.]), ak.to_numpy(jet_leadpt))
    jet_nch: ak.sum(part_charge != 0, axis=1)
-""")
-        text = text.replace("         - [part_dphi, null]\n   pf_vectors:", """         - [part_dphi, null]
+""",
+        )
+        text = text.replace(
+            "         - [part_dphi, null]\n   pf_vectors:",
+            """         - [part_dphi, null]
          - [part_ptrank, 0, 0.02]
          - [part_isCharged, null]
          - [part_ptclip, 1, 0.1]
          - [part_d0ok, null]
-   pf_vectors:""")
-        return text.replace("observers:\n", "observers:\n   - jet_leadpt\n   - jet_ptbin\n   - jet_nch\n")
+   pf_vectors:""",
+        )
+        return text.replace(
+            "observers:\n", "observers:\n   - jet_leadpt\n   - jet_ptbin\n   - jet_nch\n"
+        )
     if name == "custom_label":  # an integer class index (`truth_label`) instead of one-hot labels
         labels = "label_QCD, label_Hbb, label_Hcc, label_Hgg, label_H4q, label_Hqql, label_Zqq, label_Wqq, label_Tbqq, label_Tbl"
         return re.sub(r"labels:.*?\n\n", "labels:\n   type: custom\n   value:\n      truth_label: "
                       f"np.argmax(np.stack([{labels}], axis=1), axis=1)\n\n", text, flags=re.S)  # fmt: skip
     if name == "reweight_ref":
-        return config_variant("reweight").replace("reweight_method: flat", "reweight_method: ref").replace(
-            "reweight_threshold: 0", "reweight_threshold: 10")
+        return (
+            config_variant("reweight")
+            .replace("reweight_method: flat", "reweight_method: ref")
+            .replace("reweight_threshold: 0", "reweight_threshold: 10")
+        )
     if name == "file_magic":  # a per-file label from the file name, kept as an observer
-        return text.replace("observers:\n", "observers:\n   - sample_id\n") + """
+        return (
+            text.replace("observers:\n", "observers:\n   - sample_id\n")
+            + """
 file_magic:
    sample_id:
       train_0: 0
@@ -220,17 +238,21 @@ file_magic:
       train_2: 2
       test_: 3
 """
+        )
     if name == "monitor":
         return re.sub(r"observers:.*", "monitor_variables:\n   - jet_pt\n   - jet_sdmass\n   - jet_nparticles\n",
                       text, flags=re.S)  # fmt: skip
     if name == "custom_fn":
         return text.replace(
-            "   part_pt_log: np.log(part_pt)", "   part_pt_log: log_pt_over(part_px, part_py, 1.0)")
+            "   part_pt_log: np.log(part_pt)", "   part_pt_log: log_pt_over(part_px, part_py, 1.0)"
+        )
     if name == "regression":
         text = re.sub(r"labels:.*?\n\n", "labels:\n   type: custom\n   value:\n      target_mass: np.maximum(1, np.where(jet_nparticles > 50, jet_sdmass, 0.5 * jet_sdmass))\n\n",
                       text, flags=re.S)  # fmt: skip
         return text
-    if name == "h5":  # fixed-length arrays (zero-padded) with a stored mask: no jagged new_variables
+    if (
+        name == "h5"
+    ):  # fixed-length arrays (zero-padded) with a stored mask: no jagged new_variables
         return """
 selection:
 new_variables:
@@ -263,10 +285,16 @@ def network_file(name):
     if name == "regression":
         return REGRESSION_NET
     if name == "hooks":
-        return Path(REPO, "networks", "example_PFN.py").read_text() + "\nfrom weaver.utils.logger import _logger\n" + HOOKS
+        return (
+            Path(REPO, "networks", "example_PFN.py").read_text()
+            + "\nfrom weaver.utils.logger import _logger\n"
+            + HOOKS
+        )
     if name == "PFN_custom_label":  # num_classes from --network-option, as custom-label users do
         return network_file("PFN").replace(
-            "num_classes = len(data_config.label_value)", "num_classes = int(kwargs.get('num_classes', 10))")
+            "num_classes = len(data_config.label_value)",
+            "num_classes = int(kwargs.get('num_classes', 10))",
+        )
     return Path(REPO, "networks", f"example_{name}.py").read_text()
 
 
@@ -314,7 +342,10 @@ def base_args(fmt):
 BEST = ["--model-prefix", "out/net_best_epoch_state.pt"]
 # weaver bug: a fetch that slices part of one parquet file crashes its numba pad kernel (one
 # validation file, one file per fetch, ...); the same jets from ROOT files load fine
-BUG_BROADCAST = dict(weaver_fails="ValueError: could not broadcast input array from shape", workaround={"fmt": "root"})
+BUG_BROADCAST = dict(
+    weaver_fails="ValueError: could not broadcast input array from shape",
+    workaround={"fmt": "root"},
+)
 CASES = [
     # networks (ParT's examples, as published)
     Case("pfn"),
@@ -325,86 +356,221 @@ CASES = [
     Case("root", fmt="root"),
     Case("hdf5", fmt="h5", config="h5"),
     Case("predict-output-root", args=["--predict-output", "pred.root"]),
-    Case("root-tree-Events", fmt="root", args=["--data-train", "ev_train_*.root", "--data-test", "ev_test_*.root"]),
-    Case("root-tree-in-directory", fmt="root",
-         args=["--data-train", "dir_train_*.root", "--data-test", "dir_test_*.root"]),
+    Case(
+        "root-tree-Events",
+        fmt="root",
+        args=["--data-train", "ev_train_*.root", "--data-test", "ev_test_*.root"],
+    ),
+    Case(
+        "root-tree-in-directory",
+        fmt="root",
+        args=["--data-train", "dir_train_*.root", "--data-test", "dir_test_*.root"],
+    ),
     # data configs
     Case("auto-standardization", config="auto"),
     Case("reweighting", config="reweight"),
     Case("selection", config="selection"),
     Case("file-magic", config="file_magic"),
     Case("rich-new-variables", config="rich"),
-    Case("custom-integer-label", net="PFN_custom_label", config="custom_label",
-         args=["--network-option", "num_classes", "10"]),
+    Case(
+        "custom-integer-label",
+        net="PFN_custom_label",
+        config="custom_label",
+        args=["--network-option", "num_classes", "10"],
+    ),
     Case("reweighting-ref", config="reweight_ref"),
-    Case("no-remake-weights", config="reweight", args=["--num-epochs", "1"],
-         then=[["--no-remake-weights", "--model-prefix", "again/net"]]),
-    Case("custom-functions", config="custom_fn", args=["--custom-functions", "funcs.py"],
-         files={"funcs.py": CUSTOM_FUNCTIONS}),
-    Case("regression", net="regression", config="regression",
-         args=["--regression-mode", "--optimizer", "adamW"]),
+    Case(
+        "no-remake-weights",
+        config="reweight",
+        args=["--num-epochs", "1"],
+        then=[["--no-remake-weights", "--model-prefix", "again/net"]],
+    ),
+    Case(
+        "custom-functions",
+        config="custom_fn",
+        args=["--custom-functions", "funcs.py"],
+        files={"funcs.py": CUSTOM_FUNCTIONS},
+    ),
+    Case(
+        "regression",
+        net="regression",
+        config="regression",
+        args=["--regression-mode", "--optimizer", "adamW"],
+    ),
     # data splitting and loading
     Case("separate-val", args=["--data-val", "val_*.{fmt}"], **BUG_BROADCAST),
     Case("train-val-split", args=["--train-val-split", "0.7"]),
-    Case("data-fraction", args=["--data-fraction", "0.6", "--data-fraction-val", "0.8"], **BUG_BROADCAST),
+    Case(
+        "data-fraction",
+        args=["--data-fraction", "0.6", "--data-fraction-val", "0.8"],
+        **BUG_BROADCAST,
+    ),
     Case("file-fraction", args=["--file-fraction", "0.67"]),
     Case("fetch-by-files", args=["--fetch-by-files", "--fetch-step", "1"], **BUG_BROADCAST),
     Case("data-split", args=["--data-split-num", "2"]),
     Case("in-memory", args=["--in-memory", "--steps-per-epoch", "8", "--steps-per-epoch-val", "4"]),
-    Case("batch-sizes", args=["--batch-size-val", "48", "--batch-size-test", "100", "--fetch-step-val", "0.3"]),
+    Case(
+        "batch-sizes",
+        args=["--batch-size-val", "48", "--batch-size-test", "100", "--fetch-step-val", "0.3"],
+    ),
     Case("named-train-groups", args=["--data-train", "a:train_0.parquet", "b:train_[12].parquet"]),
     Case("named-test-groups", args=["--data-test", "a:test_a.parquet", "b:test_b.parquet"]),
-    Case("extra-selections", args=["--extra-selection-train", "jet_sdmass > 30",
-                                   "--extra-selection-val", "jet_sdmass > 30",
-                                   "--extra-selection-test", "jet_nparticles > 20"]),
+    Case(
+        "extra-selections",
+        args=[
+            "--extra-selection-train",
+            "jet_sdmass > 30",
+            "--extra-selection-val",
+            "jet_sdmass > 30",
+            "--extra-selection-test",
+            "jet_nparticles > 20",
+        ],
+    ),
     Case("cross-validation", args=["--cross-validation", "jet_nparticles%2", "--num-epochs", "1"]),
     # 2 workers over 3 parquet files: a worker with one file slices it, which crashes weaver
     Case("workers", args=["--num-workers", "2"], start="fork", **BUG_BROADCAST),
     Case("workers-root", fmt="root", args=["--num-workers", "2"], start="fork"),
     # weaver bug: under spawn (macOS, Windows) DataConfig.__getattr__ recurses in the workers
-    Case("workers-spawn", fmt="root", args=["--num-workers", "2"], start="spawn",
-         weaver_fails="RecursionError", workaround={"start": "fork"}),
+    Case(
+        "workers-spawn",
+        fmt="root",
+        args=["--num-workers", "2"],
+        start="spawn",
+        weaver_fails="RecursionError",
+        workaround={"start": "fork"},
+    ),
     Case("copy-inputs", args=["--copy-inputs"]),
-    Case("steps-per-epoch", exact=False,
-         args=["--steps-per-epoch", "8", "--steps-per-epoch-val", "4"]),
-    Case("samples-per-epoch", exact=False,
-         args=["--samples-per-epoch", "512", "--samples-per-epoch-val", "256"]),
+    Case(
+        "steps-per-epoch",
+        exact=False,
+        args=["--steps-per-epoch", "8", "--steps-per-epoch-val", "4"],
+    ),
+    Case(
+        "samples-per-epoch",
+        exact=False,
+        args=["--samples-per-epoch", "512", "--samples-per-epoch-val", "256"],
+    ),
     # optimizers and learning-rate schedules
     *[Case(f"optimizer-{o}", args=["--optimizer", o]) for o in ("adam", "adamW", "radam")],
-    Case("optimizer-options", args=["--optimizer", "adamW", "--optimizer-option", "weight_decay", "0.05",
-                                    "--optimizer-option", "betas", "(0.9, 0.99)"]),
-    *[Case(f"lr-{s.replace('+', '-')}", args=["--lr-scheduler", s, "--num-epochs", "3"])
-      for s in ("none", "steps", "flat+decay")],
+    Case(
+        "optimizer-options",
+        args=[
+            "--optimizer",
+            "adamW",
+            "--optimizer-option",
+            "weight_decay",
+            "0.05",
+            "--optimizer-option",
+            "betas",
+            "(0.9, 0.99)",
+        ],
+    ),
+    *[
+        Case(f"lr-{s.replace('+', '-')}", args=["--lr-scheduler", s, "--num-epochs", "3"])
+        for s in ("none", "steps", "flat+decay")
+    ],
     # these schedulers need the number of steps up front: weaver requires --steps-per-epoch
-    *[Case(f"lr-{s.replace('+', '-')}", exact=False,
-           args=["--lr-scheduler", s, "--num-epochs", "3", "--steps-per-epoch", "8", "--steps-per-epoch-val", "4"])
-      for s in ("flat+linear", "flat+cos", "one-cycle")],
-    Case("lr-warmup-cos", exact=False, args=["--lr-scheduler", "warmup+cos", "--warmup-steps", "5",
-                                             "--steps-per-epoch", "8", "--steps-per-epoch-val", "4"]),
-    Case("lr-flat-cos-needs-steps", args=["--lr-scheduler", "flat+cos"],
-         both_fail=r"TypeError: unsupported operand type\(s\) for \*: 'int' and 'NoneType'"),
+    *[
+        Case(
+            f"lr-{s.replace('+', '-')}",
+            exact=False,
+            args=[
+                "--lr-scheduler",
+                s,
+                "--num-epochs",
+                "3",
+                "--steps-per-epoch",
+                "8",
+                "--steps-per-epoch-val",
+                "4",
+            ],
+        )
+        for s in ("flat+linear", "flat+cos", "one-cycle")
+    ],
+    Case(
+        "lr-warmup-cos",
+        exact=False,
+        args=[
+            "--lr-scheduler",
+            "warmup+cos",
+            "--warmup-steps",
+            "5",
+            "--steps-per-epoch",
+            "8",
+            "--steps-per-epoch-val",
+            "4",
+        ],
+    ),
+    Case(
+        "lr-flat-cos-needs-steps",
+        args=["--lr-scheduler", "flat+cos"],
+        both_fail=r"TypeError: unsupported operand type\(s\) for \*: 'int' and 'NoneType'",
+    ),
     # network-file hooks
     Case("network-hooks", net="hooks"),
     # checkpoints: resume, fine-tune, predict, export, cleanup
     Case("resume", args=["--num-epochs", "1"], then=[["--num-epochs", "3", "--load-epoch", "0"]]),
-    Case("fine-tune", net="ParticleNet", args=PN_SMALL + ["--num-epochs", "1"],
-         then=[["--network-config", "finetune.py", "--model-prefix", "ft/net",
-                "--load-model-weights", "out/net_best_epoch_state.pt",
-                "--exclude-model-weights", "mod.fc.*", "--num-epochs", "1", *PN_SMALL]],
-         files={"finetune.py": "ParticleNet_finetune"}),
-    Case("freeze-weights", net="ParticleNet", args=PN_SMALL + ["--num-epochs", "1"],
-         then=[["--model-prefix", "frz/net", "--load-model-weights", "out/net_best_epoch_state.pt",
-                "--freeze-model-weights", "edge_convs.*", "--num-epochs", "1"]]),
-    Case("run-modes", args=["--run-mode", "train,val"],
-         then=[["--run-mode", "test", *BEST, "--predict-output", "test.parquet"]]),
-    Case("predict", args=["--num-epochs", "1"],
-         then=[["--predict", *BEST, "--predict-output", "again.root"]]),
-    Case("export-onnx", net="ParticleNet", args=PN_SMALL + ["--num-epochs", "1"],
-         then=[["--export-onnx", "out/model.onnx", *BEST, "--onnx-opset", "17", *PN_SMALL]]),
+    Case(
+        "fine-tune",
+        net="ParticleNet",
+        args=PN_SMALL + ["--num-epochs", "1"],
+        then=[
+            [
+                "--network-config",
+                "finetune.py",
+                "--model-prefix",
+                "ft/net",
+                "--load-model-weights",
+                "out/net_best_epoch_state.pt",
+                "--exclude-model-weights",
+                "mod.fc.*",
+                "--num-epochs",
+                "1",
+                *PN_SMALL,
+            ]
+        ],
+        files={"finetune.py": "ParticleNet_finetune"},
+    ),
+    Case(
+        "freeze-weights",
+        net="ParticleNet",
+        args=PN_SMALL + ["--num-epochs", "1"],
+        then=[
+            [
+                "--model-prefix",
+                "frz/net",
+                "--load-model-weights",
+                "out/net_best_epoch_state.pt",
+                "--freeze-model-weights",
+                "edge_convs.*",
+                "--num-epochs",
+                "1",
+            ]
+        ],
+    ),
+    Case(
+        "run-modes",
+        args=["--run-mode", "train,val"],
+        then=[["--run-mode", "test", *BEST, "--predict-output", "test.parquet"]],
+    ),
+    Case(
+        "predict",
+        args=["--num-epochs", "1"],
+        then=[["--predict", *BEST, "--predict-output", "again.root"]],
+    ),
+    Case(
+        "export-onnx",
+        net="ParticleNet",
+        args=PN_SMALL + ["--num-epochs", "1"],
+        then=[["--export-onnx", "out/model.onnx", *BEST, "--onnx-opset", "17", *PN_SMALL]],
+    ),
     Case("auto-clean", args=["--num-epochs", "3", "--auto-clean"]),
     # bookkeeping and tools
-    Case("tensorboard", args=["--tensorboard", "_tb", "--tensorboard-custom-fn", "tb_fn.py"],
-         files={"tb_fn.py": TB_CUSTOM_FN}),
+    Case(
+        "tensorboard",
+        args=["--tensorboard", "_tb", "--tensorboard-custom-fn", "tb_fn.py"],
+        files={"tb_fn.py": TB_CUSTOM_FN},
+    ),
     Case("log-file", args=["--log-file", "out/train.log"]),
     Case("log-abbreviated", args=["--log", "out/train.log"]),  # weaver 0.4's flag, still accepted
     Case("auto-model-prefix", args=["--model-prefix", "out/{auto}/net", "--log", "out/{auto}.log"]),
@@ -424,7 +590,14 @@ CASES = [
 @pytest.fixture(scope="module")
 def data(tmp_path_factory):
     d = tmp_path_factory.mktemp("jets")
-    sizes = {"train_0": 400, "train_1": 300, "train_2": 350, "val_0": 250, "test_a": 200, "test_b": 150}
+    sizes = {
+        "train_0": 400,
+        "train_1": 300,
+        "train_2": 350,
+        "val_0": 250,
+        "test_a": 200,
+        "test_b": 150,
+    }
     for i, (name, n) in enumerate(sizes.items()):
         make_jetclass_file(d / f"{name}.parquet", n, seed=i)
         make_jetclass_root(d / f"{name}.root", n, seed=i)
@@ -495,18 +668,28 @@ def run_case(case, data, tmp_path):
     if case.weaver_fails:
         work, _ = setup_case(case, "weaver", data, tmp_path / "weaver-bug")
         args = commands(case)[0]
-        finish(start("weaver", args, work, case.start), "weaver", args, expect_error=case.weaver_fails)
-    runs = {"weaver": dataclasses.replace(case, **case.workaround) if case.weaver_fails else case, "beaver": case}
+        finish(
+            start("weaver", args, work, case.start), "weaver", args, expect_error=case.weaver_fails
+        )
+    runs = {
+        "weaver": dataclasses.replace(case, **case.workaround) if case.weaver_fails else case,
+        "beaver": case,
+    }
     dirs = {pkg: setup_case(c, pkg, data, tmp_path / pkg) for pkg, c in runs.items()}
     logs = {pkg: [] for pkg in dirs}
     for i in range(len(commands(case))):
-        procs = {pkg: (start(pkg, commands(c)[i], dirs[pkg][0], c.start), commands(c)[i]) for pkg, c in runs.items()}
+        procs = {
+            pkg: (start(pkg, commands(c)[i], dirs[pkg][0], c.start), commands(c)[i])
+            for pkg, c in runs.items()
+        }
         for pkg, (proc, args) in procs.items():
             logs[pkg].append(finish(proc, pkg, args, expect_error=case.both_fail))
     return {pkg: (*dirs[pkg], logs[pkg]) for pkg in dirs}
 
 
-METRIC = re.compile(r"(AvgLoss|AvgAcc|AvgMSE|AvgMAE|validation metric|Test metric|Evaluation metrics|^\s+- )")
+METRIC = re.compile(
+    r"(AvgLoss|AvgAcc|AvgMSE|AvgMAE|validation metric|Test metric|Evaluation metrics|^\s+- )"
+)
 NOISE = re.compile(r"speed|[Tt]ime|elapsed|it/s|s/it")
 
 
@@ -517,7 +700,9 @@ def metrics(log):
         line = re.sub(r"^\[[^\]]*\]\s*(INFO|WARNING|ERROR)?:?\s*", "", line)
         if m := re.match(r"Processed (\d+) entries", line):
             out.append(f"processed {m[1]}")
-        elif METRIC.search(line) and not NOISE.search(line) and not line.lstrip().startswith("- ('"):
+        elif (
+            METRIC.search(line) and not NOISE.search(line) and not line.lstrip().startswith("- ('")
+        ):
             # (" - ('arg', value)" lines are the args dump, not metrics)
             out.append(line.replace("beaver", "weaver"))
     return out
@@ -620,12 +805,16 @@ def test_workflow(case, data, tmp_path):
         if case.exact:
             assert mw == mb, f"command {i}: metrics differ"
         else:  # same phases, same number of entries per phase
-            assert [m for m in mw if m.startswith("processed")] == [m for m in mb if m.startswith("processed")]
+            assert [m for m in mw if m.startswith("processed")] == [
+                m for m in mb if m.startswith("processed")
+            ]
 
     fw, fb = outputs(ww, inputs), outputs(bw, inputs)
     assert sorted(fw) == sorted(fb), "different output files"
     if case.id not in ("print", "lr-finder"):  # the rest leave checkpoints or arrays to compare
-        assert any(k.endswith((".pt", ".parquet", ".root")) for k in fw), f"nothing compared: {sorted(fw)}"
+        assert any(k.endswith((".pt", ".parquet", ".root")) for k in fw), (
+            f"nothing compared: {sorted(fw)}"
+        )
     for key in fw:
         assert len(fw[key]) == len(fb[key]), key
         for pw, pb in zip(fw[key], fb[key], strict=True):

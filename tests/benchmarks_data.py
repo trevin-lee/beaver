@@ -84,7 +84,6 @@ def make_jetclass_h5(path: Path, n: int, seed: int = 0, length: int = 128) -> No
         f.create_array(f.root, "part_mask", ak.to_numpy(mask).astype(np.float32))
 
 
-
 def _jets(path, n, seed):
     pq = Path(path).with_suffix(".parquet")
     if not pq.exists():

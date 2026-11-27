@@ -27,7 +27,9 @@ from tests.benchmarks_data import make_jetclass_file, make_jetclass_h5, make_jet
 from .conftest import require_weaver
 
 require_weaver()
-pytestmark = pytest.mark.skipif(os.environ.get("BEAVER_SPEED") != "1", reason="timing test: set BEAVER_SPEED=1")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("BEAVER_SPEED") != "1", reason="timing test: set BEAVER_SPEED=1"
+)
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "examples" / "jetclass" / "data.yaml"  # ParT's JetClass_full.yaml
 JETS = int(os.environ.get("BEAVER_SPEED_JETS", "20000"))
@@ -68,7 +70,12 @@ FORK = {"multiprocessing_context": "fork"}
 def loader(pkg, files, config, workers, fetch_step, batch_size=512):
     np.random.seed(1)
     torch.manual_seed(1)
-    kw = dict(for_training=True, load_range_and_fraction=((0, 1), 1, 1), fetch_step=fetch_step, name="train")
+    kw = dict(
+        for_training=True,
+        load_range_and_fraction=((0, 1), 1, 1),
+        fetch_step=fetch_step,
+        name="train",
+    )
     if pkg == "weaver":
         from weaver.utils.dataset import SimpleIterDataset
 
@@ -79,7 +86,14 @@ def loader(pkg, files, config, workers, fetch_step, batch_size=512):
     from beaver.utils.dataset import SimpleIterDataset
 
     ds = SimpleIterDataset({"_": files}, str(config), **kw)
-    return _make_loader(ds, batch_size, True, num_workers=workers, persistent_workers=False, **(FORK if workers else {}))
+    return _make_loader(
+        ds,
+        batch_size,
+        True,
+        num_workers=workers,
+        persistent_workers=False,
+        **(FORK if workers else {}),
+    )
 
 
 def one_pass(pkg, files, config, workers, fetch_step):
@@ -124,7 +138,9 @@ def test_data_loading_is_faster(jets, tmp_path, fmt, workers, fetch):
         rates.setdefault(f"{pkg}_first", first)
     assert rates["weaver_n"] == rates["beaver_n"]  # same batches (contents: test_dataset.py)
     for k in rates["weaver_first"]:
-        torch.testing.assert_close(rates["weaver_first"][k], rates["beaver_first"][k], rtol=0, atol=0)
+        torch.testing.assert_close(
+            rates["weaver_first"][k], rates["beaver_first"][k], rtol=0, atol=0
+        )
     w, b = max(rates["weaver"]), max(rates["beaver"])
     report(f"loading {fmt}, {workers} workers, {fetch} fetches, {rates['weaver_n']:,} jets", w, b)
     floor = "loader-tiny" if fetch == "tiny" else "loader-root" if fmt == "root" else "loader"
@@ -209,7 +225,14 @@ def common(jets):
 
 
 def test_training_is_faster(jets, tmp_path):
-    args = common(jets) + ["--num-epochs", "1", "--run-mode", "train,val", "--train-val-split", "0.9"]
+    args = common(jets) + [
+        "--num-epochs",
+        "1",
+        "--run-mode",
+        "train,val",
+        "--train-val-split",
+        "0.9",
+    ]
     rates = {"weaver": [], "beaver": []}
     counts = {}
     for pkg in ORDER:
@@ -226,7 +249,11 @@ def test_prediction_is_faster(jets, tmp_path):
     rates = {"weaver": [], "beaver": []}
     for pkg in ("weaver", "beaver"):
         work = workdir(tmp_path, pkg, jets)
-        cli(pkg, common(jets) + ["--num-epochs", "1", "--steps-per-epoch", "5", "--run-mode", "train"], work)
+        cli(
+            pkg,
+            common(jets) + ["--num-epochs", "1", "--steps-per-epoch", "5", "--run-mode", "train"],
+            work,
+        )
     for pkg in ORDER:
         work = workdir(tmp_path, pkg, jets)
         args = common(jets) + ["--predict", "--model-prefix", "out/net_epoch-0_state.pt",

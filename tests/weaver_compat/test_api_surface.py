@@ -19,7 +19,9 @@ require_weaver()
 import weaver  # noqa: E402
 
 MODULES = sorted(
-    m.name for m in pkgutil.walk_packages(weaver.__path__, "weaver.") if not m.name.endswith("__main__")
+    m.name
+    for m in pkgutil.walk_packages(weaver.__path__, "weaver.")
+    if not m.name.endswith("__main__")
 )
 
 
@@ -39,8 +41,11 @@ def _signature(obj):
 
 def _params(sig):
     """Parameter names, kinds and defaults; annotations ignored (beaver's code may add them)."""
+
     def default(d):  # functions, loggers, ...: a different object in each package; compare by name
-        if d is inspect.Parameter.empty or isinstance(d, (int, float, str, bytes, bool, tuple, type(None))):
+        if d is inspect.Parameter.empty or isinstance(
+            d, (int, float, str, bytes, bool, tuple, type(None))
+        ):
             return d
         return getattr(d, "__qualname__", type(d).__qualname__)
 
@@ -50,9 +55,10 @@ def _params(sig):
 def _compatible(weaver_params, sb):
     """beaver's signature starts with weaver's parameters; anything it adds is optional."""
     ours = _params(sb)
-    extra = list(sb.parameters.values())[len(weaver_params):]
+    extra = list(sb.parameters.values())[len(weaver_params) :]
     return ours[: len(weaver_params)] == weaver_params and all(
-        p.default is not inspect.Parameter.empty or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in extra
+        p.default is not inspect.Parameter.empty or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+        for p in extra
     )
 
 
@@ -87,6 +93,14 @@ def test_patching_weaver_train_functions_takes_effect():
     import beaver.train as bt
 
     src = inspect.getsource(bt._main)
-    for fn in ("train_load", "test_load", "model_setup", "optimizer_setup", "iotest", "save_root", "save_parquet"):
+    for fn in (
+        "train_load",
+        "test_load",
+        "model_setup",
+        "optimizer_setup",
+        "iotest",
+        "save_root",
+        "save_parquet",
+    ):
         assert f"{fn}(" in src, fn
         assert not hasattr(bt._main, "__wrapped__")

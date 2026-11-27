@@ -93,7 +93,10 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/beaver-only"
           P="$RUNNER_TEMP/beaver-only/bin/python"
-          if [ "$RUNNER_OS" = Linux ]; then "$P" -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu; fi
+          "$P" -m pip install -q --upgrade pip  # the venv's bundled pip is too old for some wheels
+          if [ "$RUNNER_OS" = Linux ]; then
+            "$P" -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          fi
           "$P" -m pip install -q -e ".[onnx]" onnxscript
           if [ "${{ matrix.backend }}" = rust ]; then "$P" -m pip install -q ./native; fi
           echo "BEAVER_PYTHON=$P" >> "$GITHUB_ENV"

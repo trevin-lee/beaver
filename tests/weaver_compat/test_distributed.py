@@ -59,7 +59,7 @@ def run(use_fix, timeout):
 
 
 def test_rank0_tests_alone_after_leaving_the_group():
-    hung, n = run(use_fix=True, timeout=60)
+    hung, n = run(use_fix=True, timeout=180)  # generous: 2 spawned processes on a busy CI runner
     assert not hung and n == 3  # a local, ungathered batch
 
 
