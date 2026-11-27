@@ -319,6 +319,7 @@ class Case:
     weaver_fails: str | None = None
     workaround: dict = dataclasses.field(default_factory=dict)
     both_fail: str | None = None  # weaver's own limit: both must fail with this same error
+    ordered: bool = True  # False: same values in any order (weaver's own order varies run to run)
 
 
 def base_args(fmt):
@@ -574,7 +575,9 @@ CASES = [
     Case("log-file", args=["--log-file", "out/train.log"]),
     Case("log-abbreviated", args=["--log", "out/train.log"]),  # weaver 0.4's flag, still accepted
     Case("auto-model-prefix", args=["--model-prefix", "out/{auto}/net", "--log", "out/{auto}.log"]),
-    Case("io-test", config="monitor", args=["--io-test"]),
+    # without a model the loop outpaces weaver's prefetch thread and weaver's own order varies
+    # run to run (on Linux): the same jets must be read, in some order
+    Case("io-test", config="monitor", args=["--io-test"], ordered=False),
     # --demo keeps 0.1% of each file's data per fetch: on small files no batch at all
     Case("demo", args=["--demo"], both_fail="ZeroDivisionError: division by zero"),
     Case("print", args=["--print"]),
@@ -737,10 +740,12 @@ def assert_same_tensors(a, b, what):
         assert a == b, what
 
 
-def same_arrays(a, b, what):
+def same_arrays(a, b, what, ordered=True):
     assert a.fields == b.fields, what
     for k in a.fields:
         x, y = ak.to_numpy(ak.flatten(a[k], axis=None)), ak.to_numpy(ak.flatten(b[k], axis=None))
+        if not ordered:
+            x, y = np.sort(x), np.sort(y)
         np.testing.assert_array_equal(x, y, err_msg=f"{what}:{k}")
 
 
@@ -752,7 +757,7 @@ def tb_scalars(path):
     return {t: [(e.step, e.value) for e in acc.Scalars(t)] for t in acc.Tags()["scalars"]}
 
 
-def compare_file(pw, pb, exact):
+def compare_file(pw, pb, exact, ordered=True):
     what = str(pw)
     if pw.suffix == ".pt":
         sw = torch.load(pw, map_location="cpu", weights_only=False)
@@ -763,12 +768,12 @@ def compare_file(pw, pb, exact):
             assert list(sw) == list(sb), what
     elif pw.suffix == ".parquet":
         a, b = ak.from_parquet(pw), ak.from_parquet(pb)
-        same_arrays(a, b, what) if exact else (a.fields == b.fields or pytest.fail(what))
+        same_arrays(a, b, what, ordered) if exact else (a.fields == b.fields or pytest.fail(what))
     elif pw.suffix == ".root":
         import uproot
 
         a, b = uproot.open(pw)["Events"].arrays(), uproot.open(pb)["Events"].arrays()
-        same_arrays(a, b, what) if exact else (a.fields == b.fields or pytest.fail(what))
+        same_arrays(a, b, what, ordered) if exact else (a.fields == b.fields or pytest.fail(what))
     elif pw.suffix in (".json", ".yaml", ".log", ".txt"):
         tw, tb = pw.read_text(), pb.read_text()
         if pw.suffix == ".log":
@@ -818,4 +823,4 @@ def test_workflow(case, data, tmp_path):
     for key in fw:
         assert len(fw[key]) == len(fb[key]), key
         for pw, pb in zip(fw[key], fb[key], strict=True):
-            compare_file(pw, pb, case.exact)
+            compare_file(pw, pb, case.exact, case.ordered)

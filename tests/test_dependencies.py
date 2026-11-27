@@ -55,12 +55,16 @@ def declared():
     return {re.split(r"[<>=!~\[; ]", d, maxsplit=1)[0].lower().replace("_", "-") for d in deps}
 
 
+# import name -> distribution, for when packages_distributions() can't tell (seen on CI)
+ALIASES = {"sklearn": "scikit-learn", "yaml": "pyyaml", "tables": "tables"}
+
+
 def test_weaver_mode_dependencies_are_declared():
     dists = md.packages_distributions()
     have = declared()
     missing = []
     for mod in sorted((imported_modules() - set(OPTIONAL)) | set(INDIRECT)):
-        names = {d.lower().replace("_", "-") for d in dists.get(mod, [mod])}
+        names = {d.lower().replace("_", "-") for d in dists.get(mod, [ALIASES.get(mod, mod)])}
         if not names & have:
             missing.append(f"{mod} ({INDIRECT.get(mod, 'imported')}) -> {sorted(names)}")
     assert not missing, "not in pyproject dependencies: " + "; ".join(missing)
