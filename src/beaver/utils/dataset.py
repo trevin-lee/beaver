@@ -8,7 +8,9 @@ consume ``np.random`` in the same order, so the same seed gives the same samples
   (bit-identical to weaver's numba kernel, see ``_fused_pad_and_stack``);
 - ``yield_batches=True`` yields whole collated batches ``(X, y, Z)`` -- exactly the batches a
   ``DataLoader(batch_size=..., drop_last=...)`` would assemble from the per-sample stream -- without
-  per-sample Python overhead. Use it with ``DataLoader(dataset, batch_size=None)``.
+  per-sample Python overhead. Use it with ``DataLoader(dataset, batch_size=None)``;
+- in a DataLoader worker the Rust kernels' thread pool is sized so the workers share the machine
+  instead of each starting one thread per core (``_size_worker_threads``).
 """
 
 import copy
@@ -34,6 +36,38 @@ from .data.preprocess import (
 from .data.tools import _clip, _get_content_and_offsets, _pad, _repeat_pad, _stack
 from .data.tools import _fused_pad_and_stack as _fused_pad_and_stack_numba
 from .logger import _logger
+
+
+def _available_cpus():
+    """CPUs this process may use: the cgroup CPU quota (containers, e.g. a k8s pod's CPU limit),
+    else the affinity mask, else the core count. Same basis as the Rust pool's default size."""
+    try:
+        quota, period = open("/sys/fs/cgroup/cpu.max").read().split()[:2]
+        if quota != "max":
+            return max(1, int(int(quota) / int(period)))
+    except (OSError, ValueError):
+        pass
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # macOS, Windows
+        return os.cpu_count() or 1
+
+
+def _size_worker_threads():
+    """beaver: in a DataLoader worker, size the Rust kernels' pool before its first use.
+
+    By default the pool has one thread per core, in every process: with N workers that is N pools
+    of all cores (PyTorch sets its own threads to 1 in workers for the same reason). Each worker
+    gets its share of the CPUs instead, or BEAVER_WORKER_THREADS threads if set (beaver's weaver
+    trainer sets 1 when training on CPU, where the model needs the cores). RAYON_NUM_THREADS, if
+    set, wins everywhere. Outside a worker (num_workers=0) the pool keeps all cores.
+    """
+    info = torch.utils.data.get_worker_info()
+    if info is None or "RAYON_NUM_THREADS" in os.environ:
+        return
+    n = os.environ.get("BEAVER_WORKER_THREADS")
+    n = int(n) if n else _available_cpus() // max(1, info.num_workers)
+    os.environ["RAYON_NUM_THREADS"] = str(max(1, n))
 
 
 def _collate_awkward_array_fn(batch, *, collate_fn_map=None):
@@ -761,6 +795,7 @@ class SimpleIterDataset(torch.utils.data.IterableDataset):
         return self._data_config
 
     def __iter__(self):
+        _size_worker_threads()
         it = self._sample_iter()
         if self.yield_batches:
             return _BatchIter(it, self.batch_size, self.drop_last)

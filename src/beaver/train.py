@@ -1128,6 +1128,11 @@ def _main(args):
         except AttributeError:
             pass
 
+    # beaver: training on CPU, the model needs the cores; give each DataLoader worker's Rust
+    # kernels one thread (see beaver.utils.dataset._size_worker_threads)
+    if dev.type == "cpu" and args.num_workers > 0:
+        os.environ.setdefault("BEAVER_WORKER_THREADS", "1")
+
     # load data
     if training_mode:
         train_loader, data_config, val_loader, _ = train_load(args)
