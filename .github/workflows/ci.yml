@@ -63,6 +63,8 @@ jobs:
           - { os: ubuntu-latest, python: "3.12", backend: rust }
           - { os: ubuntu-latest, python: "3.14", backend: rust }
           - { os: macos-latest, python: "3.12", backend: rust }
+          - { os: macos-latest, python: "3.12", backend: python }
+          - { os: macos-latest, python: "3.14", backend: rust }
     runs-on: ${{ matrix.os }}
     env:
       BEAVER_BACKEND: ${{ matrix.backend }}
