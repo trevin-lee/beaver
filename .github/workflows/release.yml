@@ -1,0 +1,50 @@
+name: release
+
+# Publishes beaver and beaver-native to TestPyPI or PyPI with trusted publishing (no tokens).
+# Run by hand from the Actions tab. Before the first run, register this repository as a
+# trusted publisher for both projects on the chosen index, with the workflow `release.yml`
+# and an environment of the same name as the index (`testpypi` or `pypi`).
+on:
+  workflow_dispatch:
+    inputs:
+      index:
+        description: where to publish
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: the packages and the tag agree on the version
+        run: |
+          v=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
+          for f in native/pyproject.toml native/Cargo.toml; do
+            [ "$(grep -m1 '^version' $f | cut -d'"' -f2)" = "$v" ] || { echo "$f is not $v"; exit 1; }
+          done
+          if [ "${{ inputs.index }}" = pypi ]; then
+            [ "$GITHUB_REF" = "refs/tags/v$v" ] || { echo "publish to PyPI from the tag v$v, not $GITHUB_REF"; exit 1; }
+          fi
+
+  build:
+    needs: check-version
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.index }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: ${{ inputs.index == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
+          packages-dir: dist

@@ -1,0 +1,56 @@
+name: build
+
+# Wheels and sdists for beaver and beaver-native. Called by ci.yml on every push and by
+# release.yml before publishing.
+on:
+  workflow_call:
+
+jobs:
+  wheels:
+    name: beaver-native wheels (${{ matrix.os }} ${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64 }
+          - { os: ubuntu-latest, target: aarch64 }
+          - { os: macos-latest, target: aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5  # macOS builds against the runner's interpreters
+        with:
+          python-version: |
+            3.10
+            3.11
+            3.12
+            3.13
+            3.14
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: native
+          target: ${{ matrix.target }}
+          args: --release --out dist --interpreter 3.10 3.11 3.12 3.13 3.14
+          manylinux: auto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beaver-native-${{ matrix.os }}-${{ matrix.target }}
+          path: native/dist
+
+  sdists:
+    name: sdists (beaver, beaver-native)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install build && python -m build --sdist --wheel -o dist . && python -m build --sdist -o dist native
+      - name: every distribution carries the license
+        run: |
+          for f in dist/*.tar.gz; do tar tzf "$f" | grep -q '^[^/]*/LICENSE$' || { echo "no LICENSE in $f"; exit 1; }; done
+          unzip -l dist/*.whl | grep -q 'licenses/LICENSE'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdists
+          path: dist
