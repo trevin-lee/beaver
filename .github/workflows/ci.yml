@@ -61,6 +61,7 @@ jobs:
           - { os: ubuntu-latest, python: "3.10", backend: rust }
           - { os: ubuntu-latest, python: "3.12", backend: python }
           - { os: ubuntu-latest, python: "3.12", backend: rust }
+          - { os: ubuntu-latest, python: "3.14", backend: rust }
           - { os: macos-latest, python: "3.12", backend: rust }
     runs-on: ${{ matrix.os }}
     env:
@@ -130,23 +131,50 @@ jobs:
           cat bench.md >> "$GITHUB_STEP_SUMMARY"
 
   wheels:
-    name: beaver-native wheel (${{ matrix.os }})
+    name: beaver-native wheels (${{ matrix.os }} ${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - { os: ubuntu-latest, target: x86_64 }
+          - { os: ubuntu-latest, target: aarch64 }
+          - { os: macos-latest, target: aarch64 }
     runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5  # macOS builds against the runner's interpreters
+        with:
+          python-version: |
+            3.10
+            3.11
+            3.12
+            3.13
+            3.14
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: native
+          target: ${{ matrix.target }}
+          args: --release --out dist --interpreter 3.10 3.11 3.12 3.13 3.14
+          manylinux: auto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beaver-native-${{ matrix.os }}-${{ matrix.target }}
+          path: native/dist
+
+  sdists:
+    name: sdists (beaver, beaver-native)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: PyO3/maturin-action@v1
-        with:
-          working-directory: native
-          args: --release --out dist --interpreter 3.10 3.11 3.12
-          manylinux: auto
+      - run: pip install build && python -m build --sdist --wheel -o dist . && python -m build --sdist -o dist native
+      - name: every distribution carries the license
+        run: |
+          for f in dist/*.tar.gz; do tar tzf "$f" | grep -q '^[^/]*/LICENSE$' || { echo "no LICENSE in $f"; exit 1; }; done
+          unzip -l dist/*.whl | grep -q 'licenses/LICENSE'
       - uses: actions/upload-artifact@v4
         with:
-          name: beaver-native-${{ matrix.os }}
-          path: native/dist
+          name: sdists
+          path: dist
