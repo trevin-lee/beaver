@@ -7,7 +7,7 @@ Replace "weaver" with "beaver" in your training scripts and network files, and e
 ## Switching from weaver
 
 ```bash
-pip install "beaver @ git+https://github.com/trevin-lee/beaver"
+pip install "beaver-core @ git+https://github.com/trevin-lee/beaver"
 # optional, recommended: the Rust kernels (needs a Rust toolchain, https://rustup.rs)
 pip install "beaver-native @ git+https://github.com/trevin-lee/beaver#subdirectory=native"
 ```
@@ -19,7 +19,7 @@ grep -rl weaver . --exclude-dir=.git | xargs sed -i 's/weaver/beaver/g'    # mac
 ./train_JetClass.sh ParT full
 ```
 
-The scripts now call `beaver` instead of `weaver`, and network files import `beaver.nn.model...` and `beaver.utils.logger`. Do not apply the find/replace to a requirements file that pins `weaver-core`: install beaver as above instead.
+The scripts now call `beaver` instead of `weaver`, and network files import `beaver.nn.model...` and `beaver.utils.logger`. The package is called `beaver-core`, as weaver's is `weaver-core`, so the find/replace also turns a `weaver-core` requirement into `beaver-core`. Drop weaver's version number from it, and until beaver-core is on PyPI, install it from GitHub as above.
 
 **What stays the same:**
 - **Command line:** every `weaver` argument, with the same defaults. This covers training, `--predict`, `--export-onnx`, `--io-test`, `--lr-finder`, the `--demo` profiler, cross-validation, in-memory and steps-per-epoch modes, and `torchrun` DDP.

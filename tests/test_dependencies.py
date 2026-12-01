@@ -1,4 +1,4 @@
-"""`pip install beaver` brings everything weaver mode needs, like `pip install weaver-core` does.
+"""`pip install beaver-core` brings everything weaver mode needs, like `pip install weaver-core` does.
 
 The weaver-compat tests run in an environment that also has weaver-core installed, which pulls in
 weaver's dependencies and would hide a missing one in beaver. So this checks the declaration
