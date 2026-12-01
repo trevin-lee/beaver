@@ -51,7 +51,7 @@ Models whose data loading is the bottleneck (PFN, P-CNN, and any model on a fast
 
 - **Training** speed is jets/s in the second epoch, the mean of two rounds.
 - **`--predict` on 1M test jets:** PFN 2.11× faster, ParT 1.21× faster.
-- **Data loading alone** (1000 files, `--fetch-step 0.01`, 16 CPUs): 2.30×, 2.19× and 1.87× faster with 1, 2 and 4 workers.
+- **Data loading alone** (1000 files, `--fetch-step 0.01`, 16 CPUs): 2.48×, 2.47× and 2.29× faster with 1, 2 and 4 workers, and the first batch arrives sooner (with 4 workers, 18 s → 14 s).
 
 **CPU only (`tests/weaver_compat/test_speed.py`, 16 CPUs, synthetic files laid out like JetClass):**
 
