@@ -23,6 +23,7 @@ import yaml
 
 # CI test data path - small subset of JetClass for quick testing
 CI_DATA_PATH = os.environ.get("BEAVER_CI_DATA_PATH", "/data/JetClass/ci")
+DOCKER_IMAGE = os.environ.get("BEAVER_CLEARML_IMAGE", "pytorch/pytorch:latest")
 
 # Skip all tests in this module if ClearML is not configured
 pytestmark = pytest.mark.skipif(
@@ -227,16 +228,16 @@ class TestDistributedTrainingIntegration:
 
         # Set the Docker image for execution
         task.set_base_docker(
-            docker_image="gitlab-registry.nrp-nautilus.io/cms-ml/model-dev:latest",
+            docker_image=DOCKER_IMAGE,
             docker_arguments="--shm-size=16g --ipc=host",
         )
 
         # Set the script to run
         task.set_script(
-            repository="https://gitlab.nrp-nautilus.io/cms-ml/model-dev.git",
+            repository="https://github.com/trevin-lee/beaver.git",
             branch="main",
             working_dir=".",
-            entry_point="beaver/src/cli.py",
+            entry_point="src/beaver/cli.py",
         )
 
         # Set resource requirements
@@ -308,7 +309,7 @@ class TestClearMLTaskManagement:
 
         # Set Docker image
         task.set_base_docker(
-            docker_image="gitlab-registry.nrp-nautilus.io/cms-ml/model-dev:latest",
+            docker_image=DOCKER_IMAGE,
             docker_arguments="--shm-size=8g",
         )
 

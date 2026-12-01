@@ -1,7 +1,7 @@
 # ParT on top tagging
 # Mirrors particle_transformer/train_TopLandscape.sh (ParT): ranger, batch 512, 20 epochs of
 # 2400*512 samples (val 800*512), flat+decay, in-memory with whole-file fetches.
-# Paths are for the NRP model-dev infra-datasets PVC mounted at /data.
+# Paths assume the datasets are mounted at /data.
 train:
   epochs: 20
   batch_size: 512
