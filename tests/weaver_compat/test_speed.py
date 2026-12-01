@@ -34,11 +34,13 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "examples" / "jetclass" / "data.yaml"  # ParT's JetClass_full.yaml
 JETS = int(os.environ.get("BEAVER_SPEED_JETS", "20000"))
 FILES = int(os.environ.get("BEAVER_SPEED_FILES", "8"))
-MIN_SPEEDUP = {"loader": 1.3, "loader-root": 1.0, "loader-tiny": 0.95, "train": 1.2, "predict": 1.2}
-# beaver speeds up the work per jet (padding, stacking, batching); a fetch also has fixed costs
-# (opening files, evaluating selections and new variables) it doesn't change yet. With fetches of
-# thousands of jets per file (JetClass at --fetch-step 0.01: ~1000 per file, 1M per fetch) the
-# per-jet work dominates; with tiny fetches the fixed costs do, and beaver must merely not be slower.
+MIN_SPEEDUP = {"loader": 1.3, "loader-root": 1.5, "loader-tiny": 0.95, "train": 1.2, "predict": 1.2}
+# beaver speeds up the work per jet (padding, stacking, batching) and, for ROOT, the work per fetch
+# (it keeps files open where weaver reopens them and re-parses the TTree metadata every fetch), so
+# ROOT is faster at any fetch size. Parquet reads are the same code in both (whole row groups, then
+# a slice): with fetches of thousands of jets per file (JetClass at --fetch-step 0.01: ~1000 per
+# file) the per-jet work dominates; with tiny fetches out of large row groups (here 200 jets out of
+# 10k) decoding the row group does, and beaver must merely not be slower.
 FETCH = {"large": 0.25, "tiny": 0.01}  # of 20k-jet files: 5000 or 200 jets per file per fetch
 ORDER = ("weaver", "beaver", "beaver", "weaver", "weaver", "beaver")  # 3 rounds each, alternating
 
@@ -143,7 +145,7 @@ def test_data_loading_is_faster(jets, tmp_path, fmt, workers, fetch):
         )
     w, b = max(rates["weaver"]), max(rates["beaver"])
     report(f"loading {fmt}, {workers} workers, {fetch} fetches, {rates['weaver_n']:,} jets", w, b)
-    floor = "loader-tiny" if fetch == "tiny" else "loader-root" if fmt == "root" else "loader"
+    floor = "loader-root" if fmt == "root" else "loader-tiny" if fetch == "tiny" else "loader"
     assert b / w >= MIN_SPEEDUP[floor]
 
 

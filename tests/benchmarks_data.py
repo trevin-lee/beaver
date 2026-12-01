@@ -56,16 +56,24 @@ def make_jetclass_file(path: Path, n: int, seed: int = 0) -> None:
     ak.to_parquet(ak.Array(cols), path, row_group_size=10_000)
 
 
-def make_jetclass_root(path: Path, n: int, seed: int = 0, treename: str = "tree") -> None:
+def make_jetclass_root(
+    path: Path, n: int, seed: int = 0, treename: str = "tree", basket: int = 200
+) -> None:
     """The same jets as `make_jetclass_file(path.with_suffix(".parquet"), n, seed)`, as a TTree
-    (`treename` may include a directory, e.g. "mmtree/tree")."""
+    (`treename` may include a directory, e.g. "mmtree/tree").
+
+    Laid out like the real JetClass files: LZ4(4) and baskets of `basket` jets (JetClass's
+    particle branches hold ~195 jets, ~30 kB, per basket). One `extend` would write a single
+    zlib basket per branch, so a fetch of a few hundred jets would decompress the whole branch,
+    which no real file makes either package do."""
     import uproot
 
     table = _jets(path, n, seed)
-    with uproot.recreate(path) as f:
+    with uproot.recreate(path, compression=uproot.LZ4(4)) as f:
         # a classic TTree like JetClass's (uproot >= 5.7 writes an RNTuple for f["tree"] = ...)
         tree = f.mktree(treename, {k: table[k].type.content for k in table.fields})
-        tree.extend({k: table[k] for k in table.fields})
+        for start in range(0, n, basket):
+            tree.extend({k: table[k][start : start + basket] for k in table.fields})
 
 
 def make_jetclass_h5(path: Path, n: int, seed: int = 0, length: int = 128) -> None:
