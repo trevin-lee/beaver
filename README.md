@@ -53,7 +53,20 @@ Models whose data loading is the bottleneck (PFN, P-CNN, and any model on a fast
 - **`--predict` on 1M test jets:** PFN 2.11× faster, ParT 1.21× faster.
 - **Data loading alone** (1000 files, `--fetch-step 0.01`, 16 CPUs): 2.30×, 2.19× and 1.87× faster with 1, 2 and 4 workers.
 
-<!-- CPU speed-test table: filled in from the NRP run of tests/weaver_compat/test_speed.py -->
+**CPU only (`tests/weaver_compat/test_speed.py`, 16 CPUs, synthetic files laid out like JetClass):**
+
+| test | weaver (jets/s) | beaver (jets/s) | speedup |
+|---|---|---|---|
+| loading Parquet, 2 workers | 17,509 | 40,768 | 2.33× |
+| loading Parquet, no workers | 20,260 | 41,381 | 2.04× |
+| loading ROOT, 2 workers | 15,803 | 28,221 | 1.79× |
+| loading HDF5, 2 workers | 51,613 | 84,767 | 1.64× |
+| loading ROOT, tiny fetches | 4,960 | 16,598 | 3.35× |
+| loading Parquet, tiny fetches | 5,103 | 4,902 | 0.96× |
+| training, light model | 14,577 | 17,999 | 1.23× |
+| `--predict`, light model | 11,488 | 15,954 | 1.39× |
+
+With tiny fetches (a few hundred jets per file), Parquet loading is limited by decoding whole row groups, which both packages must do.
 
 ## Weaver bugs beaver fixes
 
@@ -110,7 +123,7 @@ cd native && cargo test --release
 
 - `tests/weaver_compat` runs weaver and beaver side by side. It skips when weaver-core or the particle_transformer checkout is missing, and CI sets `BEAVER_COMPAT_REQUIRED=1` so those skips fail instead.
 - Kernel and dataset tests run against every installed backend.
-- CI runs ruff, clippy, `cargo test`, and pytest on Python 3.10 and 3.12 with each backend. It also runs the suite in an environment with only beaver installed, to catch any dependency that only weaver brings in.
+- CI runs ruff, clippy, `cargo test`, and pytest on Python 3.10 and 3.12 with each backend and on 3.14 with Rust, and builds wheels for Python 3.10–3.14 on Linux (x86_64, aarch64) and macOS (arm64). It also runs the suite in an environment with only beaver installed, to catch any dependency that only weaver brings in.
 
 ## Acknowledgements
 
