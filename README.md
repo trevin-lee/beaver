@@ -1,75 +1,121 @@
 # Beaver
 
-**Better Weaver**: a compact training framework for jet tagging and other particle-physics ML. It is configured only with YAML, reads [weaver](https://github.com/hqucms/weaver-core) data configs as they are, supports DDP, and optionally runs its data-loading hot path in parallel Rust kernels.
+**Better Weaver.** A drop-in replacement for [weaver-core](https://github.com/hqucms/weaver-core) 0.5.5. It takes the same command line, data configs and network files, gives the same results, and loads data faster. It also fixes weaver bugs that stop multi-GPU runs, small validation sets and macOS workers.
 
-- **Models:** Particle Transformer (v1) and ParticleNet, ported from weaver-core. Register your own with `@register_model`.
-- **Data:** ROOT, Parquet or HDF5 input. Weaver data YAML: `new_variables`, `selection`, padding with `wrap` or `constant`, manual or `auto` standardization, and `simple`/`index`/`custom` labels.
-- **Pipeline:**
-  - Data is sharded across DDP ranks and DataLoader workers.
-  - Each fetch reads part of every file, so batches mix files.
-  - Parquet reads load only the row groups that cover the requested range.
-  - The dataset yields whole batches.
-  - Infinite (steps-per-epoch) and in-memory modes are available.
-- **Training:**
-  - Optimizers: Ranger (RAdam + Lookahead), AdamW, and others.
-  - Schedules: flat+decay, cosine, and others, applied per step.
-  - Precision: bf16 or fp16 autocast.
-  - Checkpoints are resumable and include optimizer, scheduler and RNG state.
-  - Metrics: accuracy, AUC, and ParT-style background rejection.
-- **Outputs:** predictions to Parquet, and ONNX export using weaver's input conventions.
+Replace "weaver" with "beaver" in your training scripts and network files, and everything else stays the same.
 
-## Install
+## Switching from weaver
 
 ```bash
-pip install -e ".[dev]"          # pure Python
-pip install ./native             # optional: Rust kernels (needs a Rust toolchain)
+pip install "beaver @ git+https://github.com/trevin-lee/beaver"
+# optional, recommended: the Rust kernels (needs a Rust toolchain, https://rustup.rs)
+pip install "beaver-native @ git+https://github.com/trevin-lee/beaver#subdirectory=native"
 ```
 
-`BEAVER_BACKEND=auto|rust|python` chooses the kernel backend. The default, `auto`, uses Rust when it is installed. Both backends produce identical results, and the test suite checks this.
+Then, in your project (for example a checkout of [particle_transformer](https://github.com/jet-universe/particle_transformer)):
 
-## Usage
+```bash
+grep -rl weaver . --exclude-dir=.git | xargs sed -i 's/weaver/beaver/g'    # macOS: sed -i ''
+./train_JetClass.sh ParT full
+```
+
+The scripts now call `beaver` instead of `weaver`, and network files import `beaver.nn.model...` and `beaver.utils.logger`. Do not apply the find/replace to a requirements file that pins `weaver-core`: install beaver as above instead.
+
+**What stays the same:**
+- **Command line:** every `weaver` argument, with the same defaults. This covers training, `--predict`, `--export-onnx`, `--io-test`, `--lr-finder`, the `--demo` profiler, cross-validation, in-memory and steps-per-epoch modes, and `torchrun` DDP.
+- **Data configs:** read as they are.
+- **Network-file hooks:** `get_model`, `get_loss`, `get_train_fn`, `get_evaluate_fn`, `init_opt` and TensorBoard custom functions.
+- **Outputs:** checkpoints, ROOT/Parquet predictions, ONNX, auto-generated data YAML, logs and TensorBoard.
+- **The Python API:** every function and class in every `weaver` module exists in `beaver` with a compatible signature. That includes code that imports `SimpleIterDataset`, `_read_files`, the training loops or `weaver.train` internals.
+- **Results:** with the same seeds, beaver feeds the model the same batches in the same order as weaver. On CPU, checkpoints and predictions are bit-identical.
+
+The test suite checks this by running 66 weaver workflows with weaver and with beaver and comparing every output file. The workflows cover each network example, data format, splitting option, scheduler, selection, output format and hook.
+
+## Speed
+
+Beaver keeps weaver's data pipeline and changes how it runs:
+- **Whole batches:** the DataLoader workers build whole batches instead of single jets.
+- **Rust kernels:** padding, standardization and stacking run in parallel Rust kernels (`beaver-native`).
+- **ROOT files stay open:** files are kept open between fetches instead of being reopened and re-parsed every time.
+
+Models whose data loading is the bottleneck (PFN, P-CNN, and any model on a fast GPU) train about twice as fast. Models whose GPU compute is the bottleneck (ParT, ParticleNet) train at the same speed, and their validation and test phases still run faster.
+
+**ParT's `train_JetClass.sh` on the real JetClass files, 1 GPU (NVIDIA A10), `--num-workers 2`:**
+
+| model | weaver (jets/s) | beaver (jets/s) | training | validation | peak memory |
+|---|---|---|---|---|---|
+| PFN | 15,371 | 32,574 | **2.12×** | 2.90× | 34.0 → 28.1 GiB |
+| P-CNN | 15,622 | 31,984 | **2.05×** | 2.02× | 34.7 → 32.6 GiB |
+| ParticleNet | 2,749 | 2,749 | 1.00× | 1.23× | 32.2 → 30.4 GiB |
+| ParT | 3,131 | 3,036 | 0.97× | 1.51× | 32.1 → 30.5 GiB |
+
+- **Training** speed is jets/s in the second epoch, the mean of two rounds.
+- **`--predict` on 1M test jets:** PFN 2.11× faster, ParT 1.21× faster.
+- **Data loading alone** (1000 files, `--fetch-step 0.01`, 16 CPUs): 2.30×, 2.19× and 1.87× faster with 1, 2 and 4 workers.
+
+<!-- CPU speed-test table: filled in from the NRP run of tests/weaver_compat/test_speed.py -->
+
+## Weaver bugs beaver fixes
+
+| weaver 0.5.5 | beaver |
+|---|---|
+| **Multi-GPU (DDP):** training works, but the test phase deadlocks. NCCL aborts after 10 minutes and no predictions are written. Seen on NRP A100s and on 2× GTX 1080 Ti. | Runs the test phase and writes the predictions. |
+| **DDP ranks** race to create the log and checkpoint directories (`FileExistsError`). | Creates them safely. |
+| **A fetch that takes part of one Parquet file** crashes (`ValueError: could not broadcast input array`). This happens with a single validation file, `--fetch-by-files`, `--data-fraction`, or workers with one file each. | Loads it. |
+| **DataLoader workers under `spawn`**, the default on macOS and Windows, crash (`RecursionError` in `DataConfig`). | Works under `spawn` and `fork`. |
+
+Beaver keeps weaver's behaviour everywhere else, including its limitations:
+- Schedulers like `flat+linear` need `--steps-per-epoch`.
+- `--demo` fails on very small files.
+- Named file groups are ordered by Python's hash seed, so set `PYTHONHASHSEED` to make runs repeatable.
+
+## Settings
+
+| variable | default | effect |
+|---|---|---|
+| `BEAVER_BACKEND` | `auto` | `rust` or `python` kernels; `auto` uses Rust if `beaver-native` is installed. Both give identical results. |
+| `BEAVER_WORKER_THREADS` | CPUs ÷ workers | Rust threads per DataLoader worker. CPU training uses 1 to leave the cores to PyTorch. |
+| `RAYON_NUM_THREADS` | | Overrides the Rust thread count everywhere. |
+| `BEAVER_KEEP_FILES_OPEN` | `1` | `0` reopens ROOT files on every fetch, as weaver does. |
+| `BEAVER_LOADER` | `batches` | `samples` restores weaver's per-jet DataLoader, for comparison. |
+
+## Beaver's own YAML mode
+
+Beaver also has a configuration-file interface:
 
 ```bash
 beaver train examples/top_landscape/part.yaml
 torchrun --nproc_per_node=4 -m beaver.cli train examples/jetclass/part.yaml
-beaver predict examples/top_landscape/part.yaml   # writes scores + observers to parquet
-beaver export  examples/top_landscape/part.yaml   # ONNX + preprocessing JSON
+beaver predict examples/top_landscape/part.yaml   # scores and observers to Parquet
+beaver export  examples/top_landscape/part.yaml   # ONNX and preprocessing JSON
 ```
 
-A config file has four sections: `train` (see `TrainConfig`), `data` (a weaver data YAML plus `train_path`/`val_path`/`test_path` globs), `model` (`name`, `params`, and optional `inputs` mapping forward arguments to data groups), and `tracking` (ClearML, MLflow or none). Training resumes from `checkpoint_dir/last.pt` when that file exists.
+A config file has four sections:
+- **`train`:** see `TrainConfig`.
+- **`data`:** a weaver data YAML, plus `train_path`/`val_path`/`test_path` globs.
+- **`model`:** `name`, `params`, and optionally `inputs`, which maps forward arguments to data groups. Register your own models with `@register_model`.
+- **`tracking`:** ClearML, MLflow or none.
 
-## Performance
+Training resumes from `checkpoint_dir/last.pt` when that file exists.
 
-Each data fetch reads the files, builds the derived variables, and then runs one fused step on each input group: standardize, clip, pad, replace NaN/inf, stack, and shuffle. The Rust backend (`native/`, built with PyO3 and rayon) runs that last step in parallel over jets. It writes every jet directly to its shuffled position, so the padded arrays are never copied a second time.
-
-`python benchmarks/bench_pipeline.py` measures one process on 200k JetClass-shaped jets (four input groups, 24 variables × 128 particles) on an Apple M-series CPU:
-
-| stage | python | rust |
-|---|---|---|
-| standardize/pad/stack + shuffle | 1951 ms | 155 ms (12.6×) |
-| full fetch (read, new variables, kernels) | 2340 ms | 532 ms (4.4×) |
-| throughput per loader process | 85k jets/s | 376k jets/s |
-
-Most of the remaining time is spent in Arrow's Parquet decoding and awkward's vectorized expressions. Both are already native code.
-
-## Tests and CI
+## Tests
 
 ```bash
-pytest tests -q --ignore=tests/test_clearml_integration.py
+pip install -e ".[dev,onnx]" ./native "weaver-core==0.5.5"
+git clone https://github.com/jet-universe/particle_transformer /path/to/particle_transformer
+BEAVER_PART_REPO=/path/to/particle_transformer PYTHONHASHSEED=0 pytest tests -n auto
+BEAVER_SPEED=1 pytest tests/weaver_compat/test_speed.py -s   # timing; on a quiet machine
 cd native && cargo test --release
 ```
 
-Kernel and dataset tests run against every installed backend. The padding and load-range tests are ported from weaver-core. GitHub Actions runs on every push:
-- ruff and clippy checks
-- `cargo test` on Linux and macOS
-- pytest on Python 3.10 and 3.12, with each backend
-- a benchmark, reported in the job summary
-- builds of the `beaver-native` wheels
+- `tests/weaver_compat` runs weaver and beaver side by side. It skips when weaver-core or the particle_transformer checkout is missing, and CI sets `BEAVER_COMPAT_REQUIRED=1` so those skips fail instead.
+- Kernel and dataset tests run against every installed backend.
+- CI runs ruff, clippy, `cargo test`, and pytest on Python 3.10 and 3.12 with each backend. It also runs the suite in an environment with only beaver installed, to catch any dependency that only weaver brings in.
 
 ## Acknowledgements
 
-The ParT and ParticleNet implementations, the data-config format, the padding semantics, and several tests come from [weaver-core](https://github.com/hqucms/weaver-core) and [particle_transformer](https://github.com/jet-universe/particle_transformer) (MIT, © Huilin Qu).
+Beaver contains code from [weaver-core](https://github.com/hqucms/weaver-core) (© 2020 Huilin Qu) and [particle_transformer](https://github.com/jet-universe/particle_transformer) (© 2022 Huilin Qu, Congqiao Li, Sitian Qian), both MIT-licensed. Vendored files say so at the top. The ParT and ParticleNet models, the data-config format, the padding semantics, and several tests come from them.
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE), which also includes the upstream notices.
