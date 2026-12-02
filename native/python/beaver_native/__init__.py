@@ -5,10 +5,7 @@ from ._core import (
     num_threads,
     pad_and_stack,
     parquet_num_rows,
-    quantiles,
     read_parquet,
-    rejection_at,
-    roc_auc,
 )
 
 __all__ = [
@@ -16,8 +13,5 @@ __all__ = [
     "num_threads",
     "pad_and_stack",
     "parquet_num_rows",
-    "quantiles",
     "read_parquet",
-    "rejection_at",
-    "roc_auc",
 ]

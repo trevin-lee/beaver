@@ -2,7 +2,6 @@
 
 pub mod expr;
 pub mod kernels;
-pub mod metrics;
 pub mod reader;
 
 use std::sync::{Arc, Mutex};
@@ -240,50 +239,6 @@ mod python {
         Ok(out)
     }
 
-    /// Binary ROC AUC (average ranks for ties).
-    #[pyfunction]
-    fn roc_auc(
-        py: Python<'_>,
-        labels: PyReadonlyArray1<'_, bool>,
-        scores: PyReadonlyArray1<'_, f64>,
-    ) -> PyResult<f64> {
-        let err = |e: numpy::AsSliceError| PyValueError::new_err(e.to_string());
-        let (l, s) = (
-            labels.as_slice().map_err(err)?,
-            scores.as_slice().map_err(err)?,
-        );
-        if l.len() != s.len() {
-            return Err(PyValueError::new_err("labels and scores differ in length"));
-        }
-        Ok(py.detach(|| pool().install(|| crate::metrics::roc_auc(l, s))))
-    }
-
-    /// numpy.quantile with the default linear method.
-    #[pyfunction]
-    fn quantiles(
-        py: Python<'_>,
-        values: PyReadonlyArray1<'_, f64>,
-        qs: Vec<f64>,
-    ) -> PyResult<Vec<f64>> {
-        let v = values
-            .as_slice()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(py.detach(|| pool().install(|| crate::metrics::quantiles(v, &qs))))
-    }
-
-    /// Background rejection 1/eps_B at signal efficiency `eff`.
-    #[pyfunction]
-    fn rejection_at(
-        py: Python<'_>,
-        sig: PyReadonlyArray1<'_, f64>,
-        bkg: PyReadonlyArray1<'_, f64>,
-        eff: f64,
-    ) -> PyResult<f64> {
-        let err = |e: numpy::AsSliceError| PyValueError::new_err(e.to_string());
-        let (s, b) = (sig.as_slice().map_err(err)?, bkg.as_slice().map_err(err)?);
-        Ok(py.detach(|| pool().install(|| crate::metrics::rejection_at(s, b, eff))))
-    }
-
     /// Number of threads in this process's pool (set RAYON_NUM_THREADS to change).
     #[pyfunction]
     fn num_threads() -> usize {
@@ -297,9 +252,6 @@ mod python {
         m.add_function(wrap_pyfunction!(parquet_num_rows, m)?)?;
         m.add_function(wrap_pyfunction!(read_parquet, m)?)?;
         m.add_function(wrap_pyfunction!(eval_program, m)?)?;
-        m.add_function(wrap_pyfunction!(roc_auc, m)?)?;
-        m.add_function(wrap_pyfunction!(quantiles, m)?)?;
-        m.add_function(wrap_pyfunction!(rejection_at, m)?)?;
         Ok(())
     }
 }

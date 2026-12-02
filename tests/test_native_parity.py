@@ -1,4 +1,4 @@
-"""Native (Rust) components must reproduce the Python reference: reader, expressions, metrics, finalize."""
+"""Native (Rust) components must reproduce the Python path: reader, expressions, finalize."""
 
 import awkward as ak
 import numpy as np
@@ -43,7 +43,7 @@ def test_reader_matches_python_across_files_and_row_groups(toy_files):
         (toy_files["train"][2], 1150, 1200),
     ]
     cols = ["part_px", "part_energy", "jet_label"]
-    py = r.read_many(reads, cols, backend="python")
+    py = r.read_many(reads, cols, backend="weaver")
     rs = r.read_many(reads, cols, backend="rust")
     for c in cols:
         assert_same_column(py[c], rs[c])
@@ -148,7 +148,7 @@ def test_full_finalize_matches_python(cfg_name, examples_dir, toy_files, tmp_pat
     branches = sorted(cfg.get_load_branches(for_training=False))
     reads = [(f, 0, r.get_num_entries(f)) for f in files]
     py = finalize(
-        r.read_many(reads, branches, backend="python"), cfg, for_training=False, backend="python"
+        r.read_many(reads, branches, backend="weaver"), cfg, for_training=False, backend="weaver"
     )
     rs = finalize(
         r.read_many(reads, branches, backend="rust"), cfg, for_training=False, backend="rust"
@@ -160,39 +160,19 @@ def test_full_finalize_matches_python(cfg_name, examples_dir, toy_files, tmp_pat
         np.testing.assert_allclose(py["observers"][k], rs["observers"][k], rtol=2e-5)
 
 
-# ----------------------------------------------------------------------------------------- metrics
-
-
-@pytest.mark.parametrize("seed", [0, 1, 2])
-def test_metrics_match_numpy(seed, monkeypatch):
-    from beaver.training import metrics
-
-    rng = np.random.default_rng(seed)
-    y = rng.integers(0, 2, 20000)
-    s = np.round(rng.normal(size=20000) + y, 2)  # rounding creates many ties
-    monkeypatch.setenv("BEAVER_BACKEND", "python")
-    ref_auc, ref_rej = metrics.roc_auc(y, s), metrics.rejection_at(s[y == 1], s[y == 0], 0.3)
-    ref_q = np.percentile(s, [16, 50, 84])
-    monkeypatch.setenv("BEAVER_BACKEND", "rust")
-    assert metrics.roc_auc(y, s) == pytest.approx(ref_auc, abs=1e-12)
-    assert metrics.rejection_at(s[y == 1], s[y == 0], 0.3) == ref_rej
-    from beaver.data.kernels import _native
-
-    np.testing.assert_allclose(
-        _native.quantiles(s.astype(np.float64), [0.16, 0.5, 0.84]), ref_q, rtol=0, atol=1e-12
-    )
-
-
 # -------------------------------------------------------------------------------------------- fork
 
 
-def _child_quantile(seed):
-    import beaver_native
+def _pad_sum(seed):
+    from beaver.data.kernels import VarParams, pad_and_stack
 
-    # shuffled input: an already-sorted array lets the parallel sort return without
-    # ever touching the thread pool
-    v = np.random.default_rng(seed).permutation(200_000).astype(np.float64)
-    return beaver_native.quantiles(v, [0.5])[0]
+    # enough rows that the kernel runs on the thread pool
+    rng = np.random.default_rng(seed)
+    counts = rng.integers(0, 60, 200_000)
+    offsets = np.concatenate([[0], np.cumsum(counts)])
+    content = rng.normal(size=int(offsets[-1])).astype(np.float32)
+    out = pad_and_stack([content], offsets, [VarParams(center=0.1)], 64, backend="rust")
+    return float(out.sum(dtype=np.float64))
 
 
 @pytest.mark.skipif(not hasattr(__import__("os"), "fork"), reason="needs fork()")
@@ -200,10 +180,7 @@ def test_native_works_in_forked_child():
     """Linux DataLoader workers are forked: the native pool must not deadlock in them."""
     import multiprocessing
 
-    import beaver_native
-
-    # start the parent's thread pool and keep it busy-capable before forking
-    beaver_native.quantiles(np.random.default_rng(0).normal(size=200_000), [0.5])
+    expected = [_pad_sum(s) for s in range(2)]  # also starts the parent's thread pool
     with multiprocessing.get_context("fork").Pool(2) as p:
-        got = p.map_async(_child_quantile, range(2)).get(timeout=60)
-    assert got == [pytest.approx(99_999.5)] * 2
+        got = p.map_async(_pad_sum, range(2)).get(timeout=60)
+    assert got == expected

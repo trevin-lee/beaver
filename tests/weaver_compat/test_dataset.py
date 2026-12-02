@@ -171,7 +171,7 @@ def test_single_file_partial_fetch(workers, files, tmp_path, monkeypatch):
         )
         assert len(out[backend]) >= 10
     if len(out) == 2:
-        assert_same(out["python"], out["rust"])
+        assert_same(out["weaver"], out["rust"])
 
 
 @pytest.mark.parametrize("pad_mode", ["constant", "wrap"])

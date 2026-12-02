@@ -128,12 +128,7 @@ def auto_standardize(data_config: DataConfig, table: dict[str, Any]) -> DataConf
             vals = vals[np.isfinite(vals)].astype(np.float64)
             if len(vals) == 0:
                 raise ValueError(f"No finite values to standardize '{v.name}'")
-            if resolve_backend() == "rust":
-                from .kernels import _native
-
-                lo, center, hi = _native.quantiles(vals, [0.16, 0.50, 0.84])
-            else:
-                lo, center, hi = np.percentile(vals, [16, 50, 84])
+            lo, center, hi = np.percentile(vals, [16, 50, 84])
             width = max(hi - center, center - lo)
             v.center = float(center)
             v.scale = float(1.0 / width) if width > 0 else 1.0

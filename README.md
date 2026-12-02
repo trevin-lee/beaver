@@ -35,7 +35,7 @@ The test suite checks this by running 66 weaver workflows with weaver and with b
 
 Beaver keeps weaver's data pipeline and changes how it runs:
 - **Whole batches:** the DataLoader workers build whole batches instead of single jets.
-- **Rust kernels:** padding, standardization and stacking run in parallel Rust kernels (`beaver-native`).
+- **Rust kernels:** padding, standardization and stacking run in parallel Rust kernels (`beaver-native`). Without them, beaver runs weaver's own kernel, so there is one implementation of each step plus weaver's.
 - **ROOT files stay open:** files are kept open between fetches instead of being reopened and re-parsed every time.
 
 Models whose data loading is the bottleneck (PFN, P-CNN, and any model on a fast GPU) train about twice as fast. Models whose GPU compute is the bottleneck (ParT, ParticleNet) train at the same speed, and their validation and test phases still run faster.
@@ -86,7 +86,7 @@ Beaver keeps weaver's behaviour everywhere else, including its limitations:
 
 | variable | default | effect |
 |---|---|---|
-| `BEAVER_BACKEND` | `auto` | `rust` or `python` kernels; `auto` uses Rust if `beaver-native` is installed. Both give identical results. |
+| `BEAVER_BACKEND` | `auto` | `rust` (beaver-native) or `weaver` (weaver's own kernel); `auto` uses Rust if `beaver-native` is installed. Both give identical results. |
 | `BEAVER_WORKER_THREADS` | CPUs ÷ workers | Rust threads per DataLoader worker. CPU training uses 1 to leave the cores to PyTorch. |
 | `RAYON_NUM_THREADS` | | Overrides the Rust thread count everywhere. |
 | `BEAVER_KEEP_FILES_OPEN` | `1` | `0` reopens ROOT files on every fetch, as weaver does. |
@@ -122,7 +122,7 @@ cd native && cargo test --release
 ```
 
 - `tests/weaver_compat` runs weaver and beaver side by side. It skips when weaver-core or the particle_transformer checkout is missing, and CI sets `BEAVER_COMPAT_REQUIRED=1` so those skips fail instead.
-- Kernel and dataset tests run against every installed backend.
+- Kernel and dataset tests run against both backends and check that Rust matches weaver's kernel bit for bit.
 - CI runs ruff, clippy, `cargo test`, and pytest on Python 3.10 and 3.12 with each backend and on 3.14 with Rust, on Linux and on macOS (where DataLoader workers use `spawn`), and builds wheels for Python 3.10–3.14 on Linux (x86_64, aarch64) and macOS (arm64). It also runs the suite in an environment with only beaver installed, to catch any dependency that only weaver brings in.
 
 ## Acknowledgements

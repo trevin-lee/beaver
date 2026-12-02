@@ -219,6 +219,37 @@ def test_backends_agree_on_large_input():
     contents = [rng.normal(size=offsets[-1]).astype(np.float32) for _ in range(17)]
     params = [VarParams(0.2, 4.0)] * 17
     for mode in ("constant", "wrap"):
-        a = pad_and_stack(contents, offsets, params, 128, mode, backend="python")
+        a = pad_and_stack(contents, offsets, params, 128, mode, backend="weaver")
         b = pad_and_stack(contents, offsets, params, 128, mode, backend="rust")
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("mode", ["constant", "wrap"])
+@pytest.mark.parametrize("keep_inf", [False, True])
+def test_backends_agree_bit_for_bit_on_edge_cases(mode, keep_inf):
+    """NaN, +-inf, empty rows, pad values, row_order, and offsets covering only part of the
+    content (a fetch from the middle of a file, with buffer past the last offset)."""
+    if len(BACKENDS) < 2:
+        pytest.skip("rust backend not installed")
+    rng = np.random.default_rng(5)
+    rows = rng.integers(0, 40, size=3000)
+    rows[::7] = 0
+    offsets = 1000 + np.concatenate([[0], np.cumsum(rows)]).astype(np.int64)
+    contents = []
+    for _ in range(4):
+        c = rng.normal(size=int(offsets[-1]) + 500).astype(np.float32)
+        c[::17], c[3::19], c[5::23] = np.nan, np.inf, -np.inf
+        contents.append(c)
+    params = [
+        VarParams(),
+        VarParams(0.3, 2.0, -4.0, 4.0, pad_value=-1.0),
+        VarParams(None, 1.0, pad_value=7.0),
+        VarParams(-0.1, 0.5),
+    ]
+    order = rng.permutation(len(rows))[:2000]
+    for row_order in (None, order):
+        a, b = (
+            pad_and_stack(contents, offsets, params, 32, mode, b, row_order, keep_inf)
+            for b in ("weaver", "rust")
+        )
         np.testing.assert_array_equal(a, b)

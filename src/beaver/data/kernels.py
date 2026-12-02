@@ -1,14 +1,16 @@
 """Hot-path array kernels: fused standardize + clip + pad + nan_to_num + stack.
 
-Two interchangeable backends with identical semantics:
-- ``python``: vectorized NumPy (reference implementation, always available)
+Two backends with identical results:
 - ``rust``: the ``beaver_native`` extension (PyO3 + rayon), parallel over rows
+- ``weaver``: weaver-core's own numba kernel (``beaver.utils.data.tools``, vendored unchanged),
+  used when ``beaver_native`` is not installed
 
-Select with ``BEAVER_BACKEND=python|rust|auto`` (default ``auto``: rust if installed).
-Semantics follow weaver-core's ``_fused_pad_and_stack`` (MIT, (c) 2020 Huilin Qu):
+Select with ``BEAVER_BACKEND=rust|weaver|auto`` (default ``auto``: rust if installed).
+Semantics are weaver-core's ``_fused_pad_and_stack`` (MIT, (c) 2020 Huilin Qu):
 for each variable ``v = clip((x - center) * scale, min, max)`` if it has a center,
-then NaN -> 0 and +/-inf -> +/-float32 max; rows are truncated/padded to ``length``
-either with ``pad_value`` ("constant") or by cycling the row ("wrap", empty rows -> 0).
+then NaN -> 0 (and, outside weaver's fused path, +/-inf -> +/-float32 max); rows are
+truncated/padded to ``length`` either with ``pad_value`` ("constant") or by cycling the row
+("wrap", empty rows -> 0).
 """
 
 from __future__ import annotations
@@ -28,16 +30,16 @@ F32_MAX = np.finfo(np.float32).max
 
 
 def available_backends() -> list[str]:
-    return ["python"] + (["rust"] if _native is not None else [])
+    return ["weaver"] + (["rust"] if _native is not None else [])
 
 
 def resolve_backend(backend: str | None = None) -> str:
     backend = (backend or os.environ.get("BEAVER_BACKEND", "auto")).lower()
     if backend == "auto":
-        return "rust" if _native is not None else "python"
+        return "rust" if _native is not None else "weaver"
     if backend == "rust" and _native is None:
         raise ImportError("BEAVER_BACKEND=rust but the beaver_native extension is not installed")
-    if backend not in ("python", "rust"):
+    if backend not in ("weaver", "rust"):
         raise ValueError(f"Unknown backend '{backend}'")
     return backend
 
@@ -75,52 +77,67 @@ def get_content_and_offsets(a) -> tuple[np.ndarray, np.ndarray] | None:
     return content, offsets
 
 
-# --------------------------------------------------------------------------- python reference
+# --------------------------------------------------------------------------- weaver fallback
 
 
-def _transform(x: np.ndarray, p: VarParams, keep_inf: bool = False) -> np.ndarray:
+def _standardize(x: np.ndarray, p: VarParams) -> np.ndarray:
+    """Per-jet scalars: weaver's per-variable path (clip, then nan_to_num)."""
     x = x.astype(np.float32, copy=p.center is None)
     if p.center is not None:
         x = np.clip(
             (x - np.float32(p.center)) * np.float32(p.scale), np.float32(p.min), np.float32(p.max)
         )
-    if keep_inf:  # weaver's fused kernel: only NaN -> 0
-        return np.where(np.isnan(x), np.float32(0.0), x)
     return np.nan_to_num(x, nan=0.0, posinf=F32_MAX, neginf=-F32_MAX)
 
 
-def _pad_and_stack_python(
+def _pad_and_stack_weaver(
     contents: list[np.ndarray],
     offsets: np.ndarray,
     params: list[VarParams],
     length: int,
     wrap: bool,
-    row_order: np.ndarray | None = None,
-    keep_inf: bool = False,
+    row_order: np.ndarray | None,
+    keep_inf: bool,
 ) -> np.ndarray:
-    starts, counts = offsets[:-1], np.diff(offsets)
+    """weaver's numba kernel, on the part of each content buffer the offsets cover.
+
+    weaver's kernel copies every content buffer whole into a slot of ``offsets[-1]`` values, so a
+    buffer that extends past the last offset (a fetch from the middle of a Parquet file) crashes
+    it with "could not broadcast input array"; slicing first avoids that without changing a value.
+    """
+    from beaver.utils.data.tools import _fused_pad_and_stack
+
+    nrows = len(offsets) - 1
+    if row_order is not None and len(row_order):
+        if row_order.min() < 0 or row_order.max() >= nrows:
+            raise ValueError(f"row_order values must be in [0, {nrows})")
+    if not contents:
+        return np.zeros((nrows if row_order is None else len(row_order), 0, length), np.float32)
+    lo, hi = int(offsets[0]), int(offsets[-1])
+    rebased = ak.index.Index64(offsets - lo)
+    names = [f"v{i}" for i in range(len(contents))]
+    table = {
+        n: ak.Array(ak.contents.ListOffsetArray(rebased, ak.contents.NumpyArray(c[lo:hi])))
+        for n, c in zip(names, contents, strict=True)
+    }
+    pad_mode = "wrap" if wrap else "constant"
+    preprocess_params = {
+        n: {
+            "center": p.center,
+            "scale": p.scale,
+            "min": p.min,
+            "max": p.max,
+            "pad_value": p.pad_value,
+            "length": length,
+            "pad_mode": pad_mode,
+        }
+        for n, p in zip(names, params, strict=True)
+    }
+    out = _fused_pad_and_stack(table, names, preprocess_params)
     if row_order is not None:
-        if len(row_order) and (row_order.min() < 0 or row_order.max() >= len(counts)):
-            raise ValueError(f"row_order values must be in [0, {len(counts)})")
-        starts, counts = starts[row_order], counts[row_order]
-    nrows = len(counts)
-    out = np.empty((nrows, len(contents), length), dtype=np.float32)
-    pos = np.arange(length, dtype=np.int64)[None, :]
-    if wrap:
-        valid = np.broadcast_to((counts > 0)[:, None], (nrows, length))
-        idx = starts[:, None] + pos % np.maximum(counts, 1)[:, None]
-    else:
-        valid = pos < counts[:, None]
-        idx = starts[:, None] + np.minimum(pos, np.maximum(counts - 1, 0)[:, None])
-    for vi, (content, p) in enumerate(zip(contents, params, strict=True)):
-        vals = _transform(content, p, keep_inf)
-        gathered = (
-            vals[np.minimum(idx, max(len(vals) - 1, 0))]
-            if len(vals)
-            else np.zeros(idx.shape, np.float32)
-        )
-        fill = np.float32(0.0 if wrap else p.pad_value)
-        out[:, vi, :] = np.where(valid, gathered, fill)
+        out = out[row_order]
+    if not keep_inf:  # weaver's per-variable path ends with np.nan_to_num
+        np.nan_to_num(out, copy=False, nan=0.0, posinf=F32_MAX, neginf=-F32_MAX)
     return out
 
 
@@ -162,7 +179,7 @@ def pad_and_stack(
             row_order,
             bool(keep_inf),
         )
-    return _pad_and_stack_python(contents, offsets, params, length, wrap, row_order, keep_inf)
+    return _pad_and_stack_weaver(contents, offsets, params, length, wrap, row_order, keep_inf)
 
 
 def pad(a, length: int, value: float = 0.0, backend: str | None = None) -> np.ndarray:
@@ -191,7 +208,7 @@ def finalize_group(
     """Build one input group tensor: (N, C, L) for jagged groups, (N, C) for per-jet scalars."""
     if length is None:
         cols = [
-            _transform(_to_numpy_1d(table[n]), p) for n, p in zip(var_names, params, strict=True)
+            _standardize(_to_numpy_1d(table[n]), p) for n, p in zip(var_names, params, strict=True)
         ]
         out = np.stack(cols, axis=1)
         return out if row_order is None else out[row_order]

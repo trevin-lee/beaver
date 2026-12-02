@@ -1,4 +1,4 @@
-"""Side-by-side benchmark of beaver's training/inference infrastructure: python vs rust backends.
+"""Side-by-side benchmark of beaver's training/inference infrastructure: weaver vs rust backends.
 
     python benchmarks/compare.py [--files 8] [--jets-per-file 50000] [--workers 2] [--out results.md]
 
@@ -8,8 +8,6 @@ Each component runs on identical inputs with both backends (best of --repeat):
   pad/stack     standardize/clip/pad/stack + shuffle of all input groups
   fetch         read + derive + pad/stack (what one DataLoader worker does per fetch)
   loader        end-to-end DataLoader throughput (jets/s delivered to the training loop)
-  metrics       accuracy/AUC/rejection on a 10-class prediction set
-  quantiles     auto-standardization percentiles
 """
 
 from __future__ import annotations
@@ -34,7 +32,7 @@ from beaver.data.kernels import VarParams, _native, finalize_group  # noqa: E402
 from beaver.data.preprocess import derive_and_select, finalize  # noqa: E402
 from tests.benchmarks_data import make_jetclass_file  # noqa: E402
 
-BACKENDS = ("python", "rust")
+BACKENDS = ("weaver", "rust")
 
 
 def best(fn, repeat: int) -> float:
@@ -90,7 +88,6 @@ def main() -> None:
     ap.add_argument(
         "--passes", type=float, default=2.0, help="full data passes per loader measurement"
     )
-    ap.add_argument("--metric-jets", type=int, default=2_000_000)
     ap.add_argument("--repeat", type=int, default=3)
     ap.add_argument("--out", type=str, default=None, help="also write a markdown table here")
     args = ap.parse_args()
@@ -118,7 +115,7 @@ def main() -> None:
             b: best(lambda b=b: reader.read_many(reads, branches, backend=b), args.repeat)
             for b in BACKENDS
         }
-        rows.append(("read parquet", detail, t["python"], t["rust"], "s"))
+        rows.append(("read parquet", detail, t["weaver"], t["rust"], "s"))
 
         t = {
             b: best(
@@ -131,7 +128,7 @@ def main() -> None:
             (
                 "new_variables + selection",
                 f"{len(cfg.new_variables)} expressions",
-                t["python"],
+                t["weaver"],
                 t["rust"],
                 "s",
             )
@@ -154,7 +151,7 @@ def main() -> None:
         nvars = sum(len(g.variables) for g in cfg.inputs.values())
         t = {b: best(lambda b=b: pad_all(b), args.repeat) for b in BACKENDS}
         rows.append(
-            ("standardize/pad/stack + shuffle", f"{nvars} vars x 128", t["python"], t["rust"], "s")
+            ("standardize/pad/stack + shuffle", f"{nvars} vars x 128", t["weaver"], t["rust"], "s")
         )
 
         def fetch(b):
@@ -162,7 +159,7 @@ def main() -> None:
             finalize(reader.read_many(reads, branches, backend=b), cfg, backend=b, rng=rng)
 
         t = {b: best(lambda b=b: fetch(b), args.repeat) for b in BACKENDS}
-        rows.append(("full fetch (one worker)", detail, t["python"], t["rust"], "s"))
+        rows.append(("full fetch (one worker)", detail, t["weaver"], t["rust"], "s"))
 
         total = args.jets_per_file * len(files)
         modes = (
@@ -181,42 +178,15 @@ def main() -> None:
                 (
                     f"DataLoader: {label}",
                     f"{args.passes:g} passes, batch 512",
-                    r["python"],
+                    r["weaver"],
                     r["rust"],
                     "jets/s",
                 )
             )
 
-    from beaver.training.metrics import classification_metrics
-
-    rng = np.random.default_rng(1)
-    labels = rng.integers(0, 10, args.metric_jets)
-    logits = rng.normal(size=(args.metric_jets, 10)) + 2.0 * np.eye(10)[labels]
-    probs = np.exp(logits) / np.exp(logits).sum(1, keepdims=True)
-    t = {}
-    for b in BACKENDS:
-        os.environ["BEAVER_BACKEND"] = b
-        t[b] = best(lambda: classification_metrics(labels, probs), max(1, args.repeat - 1))
-    rows.append(
-        (
-            "metrics (acc, AUC, 18 rejections)",
-            f"{args.metric_jets:,} jets x 10 classes",
-            t["python"],
-            t["rust"],
-            "s",
-        )
-    )
-
-    vals = rng.normal(size=20_000_000)
-    t = {
-        "python": best(lambda: np.percentile(vals, [16, 50, 84]), args.repeat),
-        "rust": best(lambda: _native.quantiles(vals, [0.16, 0.5, 0.84]), args.repeat),
-    }
-    rows.append(("auto-standardization quantiles", "20M values", t["python"], t["rust"], "s"))
-
     cpu = platform.processor() or platform.machine()
     header = (
-        f"beaver infrastructure: python vs rust | {platform.system()} {cpu}, {os.cpu_count()} cores, "
+        f"beaver infrastructure: weaver vs rust | {platform.system()} {cpu}, {os.cpu_count()} cores, "
         f"rayon threads {_native.num_threads()}, torch {torch.__version__}"
     )
     lines = [
