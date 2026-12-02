@@ -7,9 +7,9 @@ Replace "weaver" with "beaver" in your training scripts and network files, and e
 ## Switching from weaver
 
 ```bash
-pip install "beaver-core @ git+https://github.com/trevin-lee/beaver"
+pip install "beaver-hep @ git+https://github.com/trevin-lee/beaver"
 # optional, recommended: the Rust kernels (needs a Rust toolchain, https://rustup.rs)
-pip install "beaver-native @ git+https://github.com/trevin-lee/beaver#subdirectory=native"
+pip install "beaver-hep-native @ git+https://github.com/trevin-lee/beaver#subdirectory=native"
 ```
 
 Then, in your project (for example a checkout of [particle_transformer](https://github.com/jet-universe/particle_transformer)):
@@ -19,7 +19,7 @@ grep -rl weaver . --exclude-dir=.git | xargs sed -i 's/weaver/beaver/g'    # mac
 ./train_JetClass.sh ParT full
 ```
 
-The scripts now call `beaver` instead of `weaver`, and network files import `beaver.nn.model...` and `beaver.utils.logger`. The package is called `beaver-core`, as weaver's is `weaver-core`, so the find/replace also turns a `weaver-core` requirement into `beaver-core`. Drop weaver's version number from it, and until beaver-core is on PyPI, install it from GitHub as above.
+The scripts now call `beaver` instead of `weaver`, and network files import `beaver.nn.model...` and `beaver.utils.logger`. The package is called `beaver-hep`. The find/replace turns a `weaver-core` requirement into `beaver-core`, which is not beaver's name on PyPI: change it to `beaver-hep` by hand, and until beaver-hep is on PyPI, install it from GitHub as above.
 
 **What stays the same:**
 - **Command line:** every `weaver` argument, with the same defaults. This covers training, `--predict`, `--export-onnx`, `--io-test`, `--lr-finder`, the `--demo` profiler, cross-validation, in-memory and steps-per-epoch modes, and `torchrun` DDP.
@@ -35,7 +35,7 @@ The test suite checks this by running 66 weaver workflows with weaver and with b
 
 Beaver keeps weaver's data pipeline and changes how it runs:
 - **Whole batches:** the DataLoader workers build whole batches instead of single jets.
-- **Rust kernels:** padding, standardization and stacking run in parallel Rust kernels (`beaver-native`). Without them, beaver runs weaver's own kernel, so there is one implementation of each step plus weaver's.
+- **Rust kernels:** padding, standardization and stacking run in parallel Rust kernels (`beaver-hep-native`). Without them, beaver runs weaver's own kernel.
 - **ROOT files stay open:** files are kept open between fetches instead of being reopened and re-parsed every time.
 
 Models whose data loading is the bottleneck (PFN, P-CNN, and any model on a fast GPU) train about twice as fast. Models whose GPU compute is the bottleneck (ParT, ParticleNet) train at the same speed, and their validation and test phases still run faster.
@@ -86,7 +86,7 @@ Beaver keeps weaver's behaviour everywhere else, including its limitations:
 
 | variable | default | effect |
 |---|---|---|
-| `BEAVER_BACKEND` | `auto` | `rust` (beaver-native) or `weaver` (weaver's own kernel); `auto` uses Rust if `beaver-native` is installed. Both give identical results. |
+| `BEAVER_BACKEND` | `auto` | `rust` (beaver-hep-native) or `weaver` (weaver's own kernel); `auto` uses Rust if `beaver-hep-native` is installed. Both give identical results. |
 | `BEAVER_WORKER_THREADS` | CPUs ÷ workers | Rust threads per DataLoader worker. CPU training uses 1 to leave the cores to PyTorch. |
 | `RAYON_NUM_THREADS` | | Overrides the Rust thread count everywhere. |
 | `BEAVER_KEEP_FILES_OPEN` | `1` | `0` reopens ROOT files on every fetch, as weaver does. |

@@ -1,17 +1,18 @@
 name: release
 
-# Publishes beaver and beaver-native to TestPyPI or PyPI with trusted publishing (no tokens).
-# Run by hand from the Actions tab. Before the first run, register this repository as a
-# trusted publisher for both projects on the chosen index, with the workflow `release.yml`
-# and an environment of the same name as the index (`testpypi` or `pypi`).
+# Publishes beaver-hep and beaver-hep-native to TestPyPI or PyPI with trusted publishing (no
+# tokens). Run by hand from the Actions tab. Each package publishes from its own environment,
+# because PyPI accepts one trusted publisher per repository, workflow and environment:
+#   beaver-hep         environment `pypi` (or `testpypi`)
+#   beaver-hep-native  environment `pypi-native` (or `testpypi-native`)
 on:
   workflow_dispatch:
     inputs:
       index:
         description: where to publish
         type: choice
-        options: [testpypi, pypi]
-        default: testpypi
+        options: [pypi, testpypi]  # testpypi needs the same publishers registered on test.pypi.org
+        default: pypi
 
 jobs:
   check-version:
@@ -33,17 +34,24 @@ jobs:
     uses: ./.github/workflows/build.yml
 
   publish:
+    name: publish ${{ matrix.package }}
     needs: build
+    strategy:
+      matrix:
+        include:
+          - { package: beaver-hep, files: "beaver_hep-*", environment: "" }
+          - { package: beaver-hep-native, files: "beaver_hep_native-*", environment: "-native" }
     runs-on: ubuntu-latest
-    environment: ${{ inputs.index }}
+    environment: ${{ inputs.index }}${{ matrix.environment }}
     permissions:
       id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: dist
+          path: all
           merge-multiple: true
-      - run: ls -l dist
+      - name: this package's files only
+        run: mkdir dist && mv all/${{ matrix.files }} dist/ && ls -l dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: ${{ inputs.index == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}

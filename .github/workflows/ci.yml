@@ -87,7 +87,7 @@ jobs:
         if: matrix.backend == 'rust'
         with:
           workspaces: native
-      - name: Build and install beaver-native
+      - name: Build and install beaver-hep-native
         if: matrix.backend == 'rust'
         run: pip install ./native
       - name: Check backend

@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "beaver-core"
+name = "beaver-hep"
 version = "0.1.0"
 description = "Better Weaver - HEP ML training framework"
 readme = "README.md"
@@ -53,7 +53,7 @@ dependencies = [
 [project.optional-dependencies]
 clearml = ["clearml>=1.14"]
 mlflow = ["mlflow>=2.10"]
-native = ["beaver-native"]
+native = ["beaver-hep-native"]
 onnx = ["onnx>=1.15", "onnxruntime>=1.17"]
 hdf5 = ["h5py>=3.8"]
 dev = [
@@ -63,7 +63,7 @@ dev = [
     "ruff>=0.1",
     "mypy>=1.0",
 ]
-all = ["beaver-core[clearml,mlflow,onnx,hdf5,dev]"]
+all = ["beaver-hep[clearml,mlflow,onnx,hdf5,dev]"]
 
 [project.scripts]
 beaver = "beaver.cli:main"

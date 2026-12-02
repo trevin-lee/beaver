@@ -1,13 +1,13 @@
 name: build
 
-# Wheels and sdists for beaver and beaver-native. Called by ci.yml on every push and by
+# Wheels and sdists for beaver-hep and beaver-hep-native. Called by ci.yml on every push and by
 # release.yml before publishing.
 on:
   workflow_call:
 
 jobs:
   wheels:
-    name: beaver-native wheels (${{ matrix.os }} ${{ matrix.target }})
+    name: beaver-hep-native wheels (${{ matrix.os }} ${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -34,11 +34,11 @@ jobs:
           manylinux: auto
       - uses: actions/upload-artifact@v4
         with:
-          name: beaver-native-${{ matrix.os }}-${{ matrix.target }}
+          name: beaver-hep-native-${{ matrix.os }}-${{ matrix.target }}
           path: native/dist
 
   sdists:
-    name: sdists (beaver, beaver-native)
+    name: sdists (beaver-hep, beaver-hep-native)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
