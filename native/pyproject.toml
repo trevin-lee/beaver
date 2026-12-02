@@ -6,9 +6,15 @@ build-backend = "maturin"
 name = "beaver-hep-native"
 version = "0.1.0"
 description = "Parallel Rust kernels for beaver (fused standardize/pad/stack)"
+readme = "README.md"
+authors = [{ name = "Trevin Lee", email = "trl008@ucsd.edu" }]
 requires-python = ">=3.10"
 license = "MIT"
 dependencies = ["numpy>=1.24"]
+
+[project.urls]
+Homepage = "https://github.com/trevin-lee/beaver"
+Repository = "https://github.com/trevin-lee/beaver"
 
 [tool.maturin]
 python-source = "python"

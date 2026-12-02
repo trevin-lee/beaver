@@ -7,10 +7,10 @@ Replace "weaver" with "beaver" in your training scripts and network files, and e
 ## Switching from weaver
 
 ```bash
-pip install "beaver-hep @ git+https://github.com/trevin-lee/beaver"
-# optional, recommended: the Rust kernels (needs a Rust toolchain, https://rustup.rs)
-pip install "beaver-hep-native @ git+https://github.com/trevin-lee/beaver#subdirectory=native"
+pip install "beaver-hep[native]"
 ```
+
+`[native]` adds the Rust kernels (`beaver-hep-native`). They have prebuilt wheels for Python 3.10–3.14 on Linux (x86_64, aarch64) and macOS (arm64); elsewhere pip builds them from source, which needs a [Rust toolchain](https://rustup.rs). `pip install beaver-hep` alone also works, using weaver's own kernel.
 
 Then, in your project (for example a checkout of [particle_transformer](https://github.com/jet-universe/particle_transformer)):
 
@@ -19,7 +19,7 @@ grep -rl weaver . --exclude-dir=.git | xargs sed -i 's/weaver/beaver/g'    # mac
 ./train_JetClass.sh ParT full
 ```
 
-The scripts now call `beaver` instead of `weaver`, and network files import `beaver.nn.model...` and `beaver.utils.logger`. The package is called `beaver-hep`. The find/replace turns a `weaver-core` requirement into `beaver-core`, which is not beaver's name on PyPI: change it to `beaver-hep` by hand, and until beaver-hep is on PyPI, install it from GitHub as above.
+The scripts now call `beaver` instead of `weaver`, and network files import `beaver.nn.model...` and `beaver.utils.logger`. The package is called `beaver-hep`. The find/replace turns a `weaver-core` requirement into `beaver-core`, which does not exist on PyPI: change it to `beaver-hep` by hand.
 
 **What stays the same:**
 - **Command line:** every `weaver` argument, with the same defaults. This covers training, `--predict`, `--export-onnx`, `--io-test`, `--lr-finder`, the `--demo` profiler, cross-validation, in-memory and steps-per-epoch modes, and `torchrun` DDP.
@@ -131,4 +131,4 @@ Beaver contains code from [weaver-core](https://github.com/hqucms/weaver-core) (
 
 ## License
 
-MIT. See [LICENSE](LICENSE), which also includes the upstream notices.
+MIT. See [LICENSE](https://github.com/trevin-lee/beaver/blob/main/LICENSE), which also includes the upstream notices.
