@@ -76,6 +76,10 @@ With tiny fetches (a few hundred jets per file), Parquet loading is limited by d
 | **DDP ranks** race to create the log and checkpoint directories (`FileExistsError`). | Creates them safely. |
 | **A fetch that takes part of one Parquet file** crashes (`ValueError: could not broadcast input array`). This happens with a single validation file, `--fetch-by-files`, `--data-fraction`, or workers with one file each. | Loads it. |
 | **DataLoader workers under `spawn`**, the default on macOS and Windows, crash (`RecursionError` in `DataConfig`). | Works under `spawn` and `fork`. |
+| **DDP ranks with different amounts of data** (e.g. 3 files on 2 GPUs): the rank that runs out first moves on to validation while the others wait in the gradient all-reduce, until NCCL's 10-minute timeout. | Every rank ends the epoch at the same batch. |
+| **DDP on CPU** (`--gpus '' --backend gloo`) crashes. | Runs one CPU process per rank. |
+| **A selection that removes every event of a fetch** crashes training (`ValueError: not enough values to unpack`), e.g. a tight selection with `--fetch-by-files` or a small `--fetch-step`. | Skips that fetch. |
+| **Checkpoints are written in place**, so a full disk or Ctrl-C during a save leaves a truncated `_best_epoch_state.pt` or `_epoch-N_state.pt` that `--predict` and `--load-epoch` can't read. | Writes each checkpoint to a temporary file and renames it into place. |
 
 Beaver keeps weaver's behaviour everywhere else, including its limitations:
 - Schedulers like `flat+linear` need `--steps-per-epoch`.
@@ -124,6 +128,8 @@ cd native && cargo test --release
 
 - `tests/weaver_compat` runs weaver and beaver side by side. It skips when weaver-core or the particle_transformer checkout is missing, and CI sets `BEAVER_COMPAT_REQUIRED=1` so those skips fail instead.
 - Kernel and dataset tests run against both backends and check that Rust matches weaver's kernel bit for bit.
+- `tests/weaver_compat/test_fuzz.py` generates random data configs, files and loader options (empty files and jets, NaN and ±inf, float64 and integer columns, chained `new_variables`, selections, reweighting, workers) and requires beaver's batches to equal weaver's whenever weaver succeeds. CI runs 30 cases; `BEAVER_FUZZ_EXAMPLES=250 BEAVER_FUZZ_SHARDS=8 pytest tests/weaver_compat/test_fuzz.py -n 8` runs a long campaign.
+- Fault tests check that damaged or deleted files, killed workers, interrupted checkpoint saves, uneven DDP ranks and a low open-file limit end in a clear error or a correct result, never a hang, and that bad input to the Rust extension (including truncated and bit-flipped Parquet files) raises a Python exception instead of panicking or aborting.
 - CI runs ruff, clippy, `cargo test`, and pytest on Python 3.10 and 3.12 with each backend and on 3.14 with Rust, on Linux and on macOS (where DataLoader workers use `spawn`), and builds wheels for Python 3.10–3.14 on Linux (x86_64, aarch64) and macOS (arm64). It also runs the suite in an environment with only beaver installed, to catch any dependency that only weaver brings in.
 
 ## Acknowledgements

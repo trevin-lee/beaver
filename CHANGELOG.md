@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Fixes found by new adversarial tests (random configs compared with weaver, fault injection, resource limits):
+- Batches now equal weaver's for float64 and integer columns, and for clip ranges with min > max, in input groups weaver standardizes per variable (raw and derived variables mixed, fetch starting mid-file). They differed in the last bit.
+- A fetch whose events all fail the selection is skipped instead of crashing training (a weaver bug).
+- Checkpoints are written atomically, so a full disk or Ctrl-C can't leave a truncated one (a weaver bug).
+- DDP ranks with different amounts of data no longer hang at the end of an epoch (a weaver bug), and DDP runs on CPU with `--gpus '' --backend gloo`.
+- An oversized padded output raises an error instead of aborting the process.
+- `BEAVER_MAX_OPEN_FILES` caps the ROOT files kept open per process, to bound their memory.
+- Dependency minimums raised to versions the test suite passes on, following weaver-core 0.5.5's.
+
 ## 0.1.0
 
 First release: a drop-in replacement for weaver-core 0.5.5.
