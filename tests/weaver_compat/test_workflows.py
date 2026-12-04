@@ -43,6 +43,9 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "examples" / "jetclass" / "data.yaml"  # ParT's JetClass_full.yaml
 
 RUNNER = """
+if {nofile!r}:  # an open-file limit like a cluster's (soft and hard, so it can't be raised)
+    import resource
+    resource.setrlimit(resource.RLIMIT_NOFILE, ({nofile!r}, {nofile!r}))
 import sys, numpy as np, torch
 np.random.seed(0)
 torch.manual_seed(0)
@@ -320,6 +323,7 @@ class Case:
     workaround: dict = dataclasses.field(default_factory=dict)
     both_fail: str | None = None  # weaver's own limit: both must fail with this same error
     ordered: bool = True  # False: same values in any order (weaver's own order varies run to run)
+    nofile: int | None = None  # RLIMIT_NOFILE for both runs
 
 
 def base_args(fmt):
@@ -616,7 +620,7 @@ def data(tmp_path_factory):
 PYTHON = {"weaver": sys.executable, "beaver": os.environ.get("BEAVER_PYTHON", sys.executable)}
 
 
-def start(prog, args, cwd, start_method=None):
+def start(prog, args, cwd, start_method=None, nofile=None):
     # hide GPUs: weaver crashes on CPU runs when CUDA is present (beaver fixes that);
     # no GUI plotting backend: --lr-finder's plot blocks on a Mac otherwise;
     # a fixed hash seed: weaver orders named file groups by iterating a set of their names
@@ -624,7 +628,7 @@ def start(prog, args, cwd, start_method=None):
     env = {**os.environ, "PYTHONPATH": str(ROOT), "CUDA_VISIBLE_DEVICES": "", "MPLBACKEND": "Agg",
            "PYTHONHASHSEED": "0"}  # fmt: skip
     return subprocess.Popen(
-        [PYTHON[prog], "-c", RUNNER.format(prog=prog, args=args, start=start_method)],
+        [PYTHON[prog], "-c", RUNNER.format(prog=prog, args=args, start=start_method, nofile=nofile)],
         cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )  # fmt: skip
 
@@ -672,7 +676,10 @@ def run_case(case, data, tmp_path):
         work, _ = setup_case(case, "weaver", data, tmp_path / "weaver-bug")
         args = commands(case)[0]
         finish(
-            start("weaver", args, work, case.start), "weaver", args, expect_error=case.weaver_fails
+            start("weaver", args, work, case.start, case.nofile),
+            "weaver",
+            args,
+            expect_error=case.weaver_fails,
         )
     runs = {
         "weaver": dataclasses.replace(case, **case.workaround) if case.weaver_fails else case,
@@ -682,7 +689,7 @@ def run_case(case, data, tmp_path):
     logs = {pkg: [] for pkg in dirs}
     for i in range(len(commands(case))):
         procs = {
-            pkg: (start(pkg, commands(c)[i], dirs[pkg][0], c.start), commands(c)[i])
+            pkg: (start(pkg, commands(c)[i], dirs[pkg][0], c.start, c.nofile), commands(c)[i])
             for pkg, c in runs.items()
         }
         for pkg, (proc, args) in procs.items():
@@ -798,6 +805,11 @@ def compare_file(pw, pb, exact, ordered=True):
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c.id)
 def test_workflow(case, data, tmp_path):
+    check_workflow(case, data, tmp_path)
+
+
+def check_workflow(case, data, tmp_path):
+    """Run `case` with both packages on the files in `data` and compare everything."""
     res = run_case(case, data, tmp_path)
     (ww, inputs, wlogs), (bw, _, blogs) = res["weaver"], res["beaver"]
     if case.both_fail:  # same failure, and the same metrics up to it
