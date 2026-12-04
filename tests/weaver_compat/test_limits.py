@@ -2,9 +2,11 @@
 
 Clusters often set RLIMIT_NOFILE to 1024 (sometimes hard). Beaver keeps ROOT files open between
 fetches (weaver reopens them), so with more files than its cap it has to evict, not fail. Each
-workflow here runs both command lines under a hard limit of 64 on 120 small files, so beaver's
-cap (half the limit) is well below the number of files, and compares every output as
-test_workflows does.
+workflow here runs both command lines under a low hard limit on 120 small files and compares every
+output as test_workflows does. Without workers the limit is 64, so beaver's cap (half the limit) is
+well below the number of files. With workers it is 256 (macOS's default soft limit): on Linux,
+PyTorch passes each batch from a worker through a file descriptor, so at 64 weaver itself fails
+("Too many open files. Communication with the workers is no longer possible").
 """
 
 import pytest
@@ -17,12 +19,19 @@ from .test_workflows import Case, check_workflow
 pytestmark = test_workflows.pytestmark  # weaver-core and the particle_transformer checkout
 
 NOFILE = 64
+NOFILE_WORKERS = 256
 CASES = [
     Case("nofile-root", fmt="root", nofile=NOFILE),
     Case(
-        "nofile-root-workers", fmt="root", args=["--num-workers", "2"], start="fork", nofile=NOFILE
+        "nofile-root-workers",
+        fmt="root",
+        args=["--num-workers", "2"],
+        start="fork",
+        nofile=NOFILE_WORKERS,
     ),
-    Case("nofile-parquet-workers", args=["--num-workers", "2"], start="fork", nofile=NOFILE),
+    Case(
+        "nofile-parquet-workers", args=["--num-workers", "2"], start="fork", nofile=NOFILE_WORKERS
+    ),
 ]
 
 

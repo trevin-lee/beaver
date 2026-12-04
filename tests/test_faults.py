@@ -252,7 +252,9 @@ def test_killed_worker_is_reported(batched, good, tmp_path):
     kw = {"for_training": True, "fetch_step": 0.1}
     then = "os.kill(it._workers[0].pid, signal.SIGKILL)"  # what the OOM killer does
     rc, out, _ = load(tmp_path, good["parquet"], workers=2, kw=kw, then=then, batched=batched)
-    assert rc != 0 and "exited unexpectedly" in out, out[-3000:]
+    # PyTorch reports a dead worker either way, depending on where the parent is when it dies
+    died = ("exited unexpectedly", "Connection reset by peer")
+    assert rc != 0 and any(m in out for m in died), out[-3000:]
 
 
 @pytest.mark.parametrize("error", [OSError(28, "No space left on device"), KeyboardInterrupt()])
@@ -347,7 +349,14 @@ def ddp(tmp_path, train_files, timeout, env=None):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    torchrun = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node=2"]
+    torchrun = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--nproc_per_node=2",
+        "--master_addr",
+        "127.0.0.1",
+    ]
     log = tmp_path / "log.txt"
     with open(log, "w") as f:  # a file, not a pipe: ranks left running can't hold the test up
         proc = subprocess.Popen(
@@ -358,6 +367,9 @@ def ddp(tmp_path, train_files, timeout, env=None):
                 "PYTHONPATH": str(ROOT / "src"),
                 "OMP_NUM_THREADS": "1",
                 "CUDA_VISIBLE_DEVICES": "",
+                # gloo otherwise binds to the interface the hostname resolves to, which on CI's
+                # macOS runners is unreachable, so the ranks never connect
+                "GLOO_SOCKET_IFNAME": "lo0" if sys.platform == "darwin" else "lo",
                 **(env or {}),
             },
             stdout=f,
