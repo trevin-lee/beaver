@@ -71,6 +71,17 @@ def test_open_file_cap_evicts_oldest(root_files, monkeypatch):
     assert [ak.to_list(x) for x in ref] == [ak.to_list(x) for x in new]
 
 
+def test_max_open_files_setting_caps_the_cache(root_files, monkeypatch):
+    monkeypatch.setenv("BEAVER_MAX_OPEN_FILES", "1")
+    ref = read(root_files, RANGES, False, monkeypatch)
+    new = read(root_files, RANGES, True, monkeypatch)
+    assert len(fileio._OPEN_TREES) == 1
+    assert [ak.to_list(x) for x in ref] == [ak.to_list(x) for x in new]
+    monkeypatch.setenv("BEAVER_MAX_OPEN_FILES", "many")
+    with pytest.raises(ValueError, match="BEAVER_MAX_OPEN_FILES"):
+        fileio._max_open_files()
+
+
 def _child_reads(files, out):
     out.put((len(fileio._OPEN_TREES), ak.to_list(fileio._read_files(files, BRANCHES, (0, 0.2)))))
 

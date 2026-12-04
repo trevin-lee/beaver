@@ -32,6 +32,8 @@ def _read_hdf5(filepath, branches, load_range=None):
 # (--fetch-step 0.01 reopens each file 100 times per pass), and reopening re-parses the file and
 # TTree metadata each time; on JetClass that was over half of the read time. Handles are per
 # process (DataLoader workers open their own) and capped below the open-file limit (LRU).
+# Each kept tree holds its basket index in memory (~1.5 MB for a JetClass file, 52 branches x 500
+# baskets), so BEAVER_MAX_OPEN_FILES can cap the count lower to bound memory.
 # BEAVER_KEEP_FILES_OPEN=0 restores weaver's open-per-fetch behaviour. Same rows, same arrays.
 _OPEN_TREES = collections.OrderedDict()  # (path, treename) -> [file, tree, {branches: names}]
 _OPEN_TREES_PID = None
@@ -42,7 +44,14 @@ def _keep_files_open():
 
 
 def _max_open_files():
-    """Half the open-file limit (raising the soft limit toward the hard one, as macOS starts at 256)."""
+    """BEAVER_MAX_OPEN_FILES if set, else half the open-file limit (raising the soft limit toward
+    the hard one, as macOS starts at 256)."""
+    cap = os.environ.get("BEAVER_MAX_OPEN_FILES")
+    if cap:
+        try:
+            return max(1, int(cap))
+        except ValueError:
+            raise ValueError(f"BEAVER_MAX_OPEN_FILES must be an integer, got {cap!r}") from None
     try:
         import resource
 
