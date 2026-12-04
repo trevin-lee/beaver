@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 Fixes found by new adversarial tests (random configs compared with weaver, fault injection, resource limits):
 - Batches now equal weaver's for float64 and integer columns, and for clip ranges with min > max, in input groups weaver standardizes per variable (raw and derived variables mixed, fetch starting mid-file). They differed in the last bit.
