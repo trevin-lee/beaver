@@ -108,7 +108,7 @@ def _fused_pad_and_stack(table, var_names, preprocess_params, dtype="float32", b
     pad_mode = preprocess_params[var_names[0]]["pad_mode"]
     shared_rebased = shared_offsets - shared_offsets[0]
     weaver_fuses = True  # weaver's own criterion: identical raw offsets
-    contents, params = [], []
+    raw = []
     for vn in var_names:
         result = _get_content_and_offsets(table[vn])
         if result is None or len(result[1]) != len(shared_offsets):
@@ -118,15 +118,32 @@ def _fused_pad_and_stack(table, var_names, preprocess_params, dtype="float32", b
             weaver_fuses = False
             if not np.array_equal(offsets - offsets[0], shared_rebased):
                 return None
-        contents.append(content[int(offsets[0]) : int(offsets[-1])])
+        raw.append(content[int(offsets[0]) : int(offsets[-1])])
+    contents, params = [], []
+    for vn, content in zip(var_names, raw, strict=True):
         p = preprocess_params[vn]
+        pad_value = float(np.float32(p.get("pad_value", 0)))
+        if (
+            not weaver_fuses
+            and p["center"] is not None
+            and (content.dtype != np.float32 or p["min"] > p["max"])
+        ):
+            # weaver's fallback standardizes in the column's own dtype (float64 for float64 and
+            # integer columns) and clips with np.clip (all values -> max when min > max) before
+            # padding casts to float32; the kernel works in float32 and clips if/elif. Do it the
+            # fallback's way here and let the kernel only pad.
+            content = np.clip((content - p["center"]) * p["scale"], p["min"], p["max"])
+            contents.append(content.astype(np.float32))
+            params.append(VarParams(center=None, pad_value=pad_value))
+            continue
+        contents.append(content)
         params.append(
             VarParams(
                 center=None if p["center"] is None else float(np.float32(p["center"])),
                 scale=float(np.float32(p["scale"])),
                 min=float(np.float32(p["min"])),
                 max=float(np.float32(p["max"])),
-                pad_value=float(np.float32(p.get("pad_value", 0))),
+                pad_value=pad_value,
             )
         )
     return pad_and_stack(

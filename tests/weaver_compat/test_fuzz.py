@@ -27,7 +27,9 @@ import awkward as ak
 import numpy as np
 import pytest
 import yaml
-from hypothesis import HealthCheck, event, given, note, settings
+from hypothesis import HealthCheck, currently_in_test_context, given, settings
+from hypothesis import event as _event
+from hypothesis import note as _note
 from hypothesis import strategies as st
 
 from .conftest import require_weaver
@@ -278,6 +280,16 @@ def scenarios(draw):
 # runner
 
 
+def note(msg):
+    if currently_in_test_context():
+        _note(msg)
+
+
+def event(msg):
+    if currently_in_test_context():
+        _event(msg)
+
+
 def _write_config(d: Path, tag: str, config: dict) -> str:
     sub = d / tag
     sub.mkdir()
@@ -344,3 +356,54 @@ def check(sc: Scenario):
 @given(sc=scenarios())
 def test_beaver_matches_weaver_on_random_scenarios(shard, sc):
     check(sc)
+
+
+# Scenarios the fuzzer found: each failed before its fix. Kept as plain regression tests.
+_FALLBACK = dict(
+    fmt="parquet",
+    rows=[60, 60],
+    max_count=5,
+    special_rate=0.0,
+    bad_label_rate=0.0,
+    nclass=2,
+    workers=0,
+    batched=False,
+    seed=0,
+    loader={
+        "for_training": False,
+        "load_range_and_fraction": ((0.8, 1), 1, 1),
+        "fetch_by_files": True,
+        "fetch_step": 1,
+        "file_fraction": 1,
+        "batch_size": 64,
+    },
+)
+
+
+def _fallback_scenario(dtype, clip):
+    """A group mixing a derived variable (offsets from 0) with a raw one read from the middle of
+    a file (offsets from the slice): weaver standardizes it in its per-variable fallback."""
+    dtypes = dict.fromkeys(JAG + FLAT, "float32") | {"p1": dtype}
+    config = {
+        "treename": None,
+        "selection": None,
+        "new_variables": {"nj0": "np.log(p0)"},
+        "preprocess": {"method": "manual", "data_fraction": 0.1},
+        "inputs": {
+            "g0": {
+                "length": 16,
+                "pad_mode": "constant",
+                "vars": [["nj0"], ["p1", 0.3, 0.7, *clip]],
+            }
+        },
+        "labels": {"type": "simple", "value": ["label_0", "label_1"]},
+    }
+    return Scenario(dtypes=dtypes, config=config, **_FALLBACK)
+
+
+@pytest.mark.parametrize("clip", [(-5.0, 5.0), (-0.5, -2.0)], ids=["clip", "min>max"])
+@pytest.mark.parametrize("dtype", ["float32", "float64", "int64"])
+def test_fallback_group_standardization(dtype, clip):
+    """weaver's fallback standardizes float64/int columns in float64 and clips with np.clip; beaver
+    differed in the last bit (float32 arithmetic) and when min > max (if/elif clipping)."""
+    check(_fallback_scenario(dtype, clip))
