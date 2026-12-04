@@ -113,7 +113,18 @@ mod python {
         let nout = validate(&slices, offsets, &params, order)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
-        let mut out = vec![0f32; nout * nvars * length];
+        // An oversized request must raise, not wrap around or abort the process.
+        let total = nout
+            .checked_mul(nvars)
+            .and_then(|n| n.checked_mul(length))
+            .ok_or_else(|| PyValueError::new_err("padded output size overflows"))?;
+        let mut out: Vec<f32> = Vec::new();
+        out.try_reserve_exact(total).map_err(|_| {
+            PyValueError::new_err(format!(
+                "cannot allocate the padded output ({nout} x {nvars} x {length} float32)"
+            ))
+        })?;
+        out.resize(total, 0.0);
         py.detach(|| {
             pool().install(|| {
                 pad_and_stack_into(&mut out, &slices, offsets, &params, length, wrap, order)
