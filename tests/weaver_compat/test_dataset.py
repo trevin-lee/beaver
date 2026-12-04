@@ -316,3 +316,36 @@ def test_same_batches_from_root_files_across_fetches(workers, tmp_path_factory, 
     )
     assert len(ref) > 10  # 8 fetches
     assert_same(ref, new)
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["samples", "batched"])
+def test_fetch_emptied_by_selection_is_skipped(batched, tmp_path):
+    """weaver crashes ("not enough values to unpack") when a selection removes every event of a
+    fetch; beaver moves on to the next fetch, giving the batches of the files that pass."""
+    passing = str(tmp_path / "pass.parquet")
+    failing = str(tmp_path / "fail.parquet")
+    make_jetclass_file(passing, 900, seed=1)
+    make_jetclass_file(failing, 700, seed=2)
+    t = ak.from_parquet(failing)
+    ak.to_parquet(ak.with_field(t, t["jet_pt"] * 0 + 100.0, "jet_pt"), failing)
+    text = (ROOT / "examples" / "jetclass" / "data.yaml").read_text()
+    text = text.replace("selection:\n", "selection: jet_pt > 300\n", 1)
+    kw = dict(
+        for_training=False,
+        load_range_and_fraction=((0, 1), 1, 1),
+        fetch_by_files=True,
+        fetch_step=1,
+    )
+    with pytest.raises(ValueError, match="not enough values to unpack"):
+        batches("weaver", config_copy(tmp_path, "w", text), [failing, passing], n=1000, **kw)
+    ref = batches("weaver", config_copy(tmp_path, "wp", text), [passing], n=1000, **kw)
+    new = batches(
+        "beaver",
+        config_copy(tmp_path, "b", text),
+        [failing, passing],
+        batched=batched,
+        n=1000,
+        **kw,
+    )
+    assert len(ref) > 3
+    assert_same(ref, new)

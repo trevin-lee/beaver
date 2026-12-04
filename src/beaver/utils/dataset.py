@@ -264,7 +264,10 @@ def _preprocess(table, data_config, options):
         funcs=data_config.var_funcs,
     )
     if len(table) == 0:
-        return []
+        # beaver fix: weaver returns [] here, which `_load_next` can't unpack, so one fetch whose
+        # events all fail the selection (a file read alone, a worker's share) ends the run; an
+        # empty fetch is one the iterator skips
+        return table, np.arange(0)
     # define new variables
     aux_var_funcs = (
         data_config.train_var_funcs if options["training"] else data_config.test_var_funcs
@@ -558,6 +561,7 @@ class _SimpleIter:
         """Make ``self.indices[self.cursor]`` valid (weaver's IndexError branch); StopIteration at the end."""
         # case 1: first entry, `self.indices` is still empty
         # case 2: running out of entries, `self.indices` is not empty
+        empty_fetches = 0
         while True:
             if self._in_memory and len(self.indices) > 0:
                 # only need to re-shuffle the indices, if this is not the first entry
@@ -581,6 +585,14 @@ class _SimpleIter:
             # check if any entries are fetched (i.e., passing selection) -- if not, do another fetch
             if len(self.indices) > 0:
                 break
+            # beaver: in infinity mode the fetches restart forever, so a full pass with no entries
+            # would spin here without end
+            empty_fetches += 1
+            if empty_fetches > len(self.load_filelist_and_ranges):
+                raise RuntimeError(
+                    "No entries passed the selection in a full pass over the files of DataIter "
+                    f"{self._name}: {json.dumps(self.worker_file_dict)}"
+                )
         # reset cursor
         self.cursor = 0
 
