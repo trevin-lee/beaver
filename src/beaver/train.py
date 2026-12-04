@@ -307,6 +307,35 @@ def _write_atomic(write, path):
         raise
 
 
+class _StopTogether:
+    """A DataLoader whose epochs end on every rank at once: at the batch count of the rank with the
+    fewest batches.
+
+    beaver fix: weaver gives each rank its own files, so ranks with fewer (or smaller) files run
+    out of batches first and move on to the next collective (validation's all_gather) while the
+    others wait in the gradient all-reduce: the run hangs until NCCL's timeout. Before each batch
+    the ranks agree that all of them have one; with the same batch count everywhere (the only
+    case weaver finishes), every rank sees exactly the batches it saw before.
+    """
+
+    def __init__(self, loader, dev):
+        self.loader = loader
+        self.dev = dev
+
+    def __getattr__(self, name):  # .dataset, .batch_size, ... as the DataLoader has them
+        return getattr(self.loader, name)
+
+    def __iter__(self):
+        batches = iter(self.loader)
+        while True:
+            batch = next(batches, None)
+            more = torch.tensor([batch is not None], dtype=torch.int32, device=self.dev)
+            torch.distributed.all_reduce(more, op=torch.distributed.ReduceOp.MIN)
+            if not more.item():
+                return
+            yield batch
+
+
 def _leave_distributed(local_rank):
     """Before testing, after a distributed run: returns True on the ranks that should stop.
 
@@ -1156,6 +1185,9 @@ def _main(args):
     # load data
     if training_mode:
         train_loader, data_config, val_loader, _ = train_load(args)
+        if args.backend is not None:
+            train_loader = _StopTogether(train_loader, dev)
+            val_loader = _StopTogether(val_loader, dev)
     else:
         test_loaders, data_config = test_load(args)
 
