@@ -1156,18 +1156,23 @@ def _main(args):
     training_mode = any(m in args.run_mode for m in ["train", "val"])
 
     # device
-    if args.gpus:
+    if args.backend is not None:
         # distributed training
-        if args.backend is not None:
-            local_rank = args.local_rank
+        local_rank = args.local_rank
+        if args.gpus:
             torch.cuda.set_device(local_rank)
             gpus = [local_rank]
             dev = torch.device(local_rank)
-            torch.distributed.init_process_group(backend=args.backend)
-            _logger.info(f"Using distributed PyTorch with {args.backend} backend")
         else:
-            gpus = [int(i) for i in args.gpus.split(",")]
-            dev = torch.device(gpus[0])
+            # beaver: one CPU process per rank (--gpus '' --backend gloo); weaver wraps the model
+            # in DDP without a process group there and crashes
+            gpus = None
+            dev = torch.device("cpu")
+        torch.distributed.init_process_group(backend=args.backend)
+        _logger.info(f"Using distributed PyTorch with {args.backend} backend")
+    elif args.gpus:
+        gpus = [int(i) for i in args.gpus.split(",")]
+        dev = torch.device(gpus[0])
     else:
         gpus = None
         dev = torch.device("cpu")
@@ -1223,7 +1228,10 @@ def _main(args):
         if args.backend is not None:
             model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
             model = torch.nn.parallel.DistributedDataParallel(
-                model, device_ids=gpus, output_device=local_rank, find_unused_parameters=False
+                model,
+                device_ids=gpus,
+                output_device=local_rank if gpus else None,
+                find_unused_parameters=False,
             )
 
         # optimizer & learning rate
