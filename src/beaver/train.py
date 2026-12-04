@@ -287,6 +287,26 @@ def _make_loader(dataset, batch_size, drop_last, **kwargs):
     return DataLoader(dataset, batch_size=batch_size, drop_last=drop_last, **kwargs)
 
 
+def _write_atomic(write, path):
+    """``write(tmp)``, then rename ``tmp`` to ``path``: ``path`` is either the old file or the
+    complete new one.
+
+    beaver fix: weaver writes checkpoints in place, so a save cut short (disk full, Ctrl-C, the
+    OOM killer) leaves a truncated ``_epoch-N_state.pt`` that resuming from fails to read, and a
+    copy cut short replaces the previous ``_best_epoch_state.pt`` with a truncated one.
+    """
+    tmp = f"{path}.partial"
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _leave_distributed(local_rank):
     """Before testing, after a distributed run: returns True on the ranks that should stop.
 
@@ -1242,8 +1262,14 @@ def _main(args):
                         glob.glob(args.model_prefix + "_epoch-*.pt") if args.auto_clean else []
                     )
                     ckpt_base_name = f"{args.model_prefix}_epoch-{epoch}"
-                    torch.save(unwrap_model(model).state_dict(), f"{ckpt_base_name}_state.pt")
-                    torch.save(opt.state_dict(), f"{ckpt_base_name}_optimizer.pt")
+                    _write_atomic(
+                        functools.partial(torch.save, unwrap_model(model).state_dict()),
+                        f"{ckpt_base_name}_state.pt",
+                    )
+                    _write_atomic(
+                        functools.partial(torch.save, opt.state_dict()),
+                        f"{ckpt_base_name}_optimizer.pt",
+                    )
                     if os.path.exists(f"{ckpt_base_name}_state.pt") and os.path.exists(
                         f"{ckpt_base_name}_optimizer.pt"
                     ):
@@ -1279,12 +1305,16 @@ def _main(args):
                 if is_best_epoch:
                     best_valid_metric = valid_metric
                     if args.model_prefix and (args.backend is None or local_rank == 0):
-                        shutil.copy2(
-                            f"{args.model_prefix}_epoch-{epoch}_state.pt",
+                        _write_atomic(
+                            functools.partial(
+                                shutil.copy2, f"{args.model_prefix}_epoch-{epoch}_state.pt"
+                            ),
                             args.model_prefix + "_best_epoch_state.pt",
                         )
-                        shutil.copy2(
-                            f"{args.model_prefix}_epoch-{epoch}_optimizer.pt",
+                        _write_atomic(
+                            functools.partial(
+                                shutil.copy2, f"{args.model_prefix}_epoch-{epoch}_optimizer.pt"
+                            ),
                             args.model_prefix + "_best_epoch_optimizer.pt",
                         )
                 _logger.info(
