@@ -147,4 +147,4 @@ Beaver contains code from [weaver-core](https://github.com/hqucms/weaver-core) (
 
 ## License
 
-MIT. See [LICENSE](https://github.com/trevin-lee/beaver/blob/main/LICENSE), which also includes the upstream notices.
+MIT. See [LICENSE](https://github.com/trevin-lee/beaver/blob/main/LICENSE). [NOTICE](https://github.com/trevin-lee/beaver/blob/main/NOTICE) reproduces the licenses of the weaver-core and particle_transformer code beaver includes.
