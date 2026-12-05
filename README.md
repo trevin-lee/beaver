@@ -1,8 +1,22 @@
-# Beaver
+<p align="center">
+  <img src="https://raw.githubusercontent.com/trevin-lee/beaver/main/docs/assets/banner.svg" alt="beaver: Better Weaver, a drop-in replacement for weaver-core" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/beaver-hep/"><img src="https://img.shields.io/pypi/v/beaver-hep?color=d98a3a&label=PyPI" alt="PyPI version"></a>
+  <a href="https://pypi.org/project/beaver-hep/"><img src="https://img.shields.io/pypi/pyversions/beaver-hep?color=5d5148" alt="Python versions"></a>
+  <a href="https://github.com/trevin-lee/beaver/actions/workflows/ci.yml"><img src="https://github.com/trevin-lee/beaver/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/trevin-lee/beaver/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-5d5148" alt="MIT license"></a>
+</p>
 
 **Better Weaver.** A drop-in replacement for [weaver-core](https://github.com/hqucms/weaver-core) 0.5.5. It takes the same command line, data configs and network files, gives the same results, and loads data faster. It also fixes weaver bugs that stop multi-GPU runs, small validation sets and macOS workers.
 
-Replace "weaver" with "beaver" in your training scripts and network files, and everything else stays the same.
+Replace "weaver" with "beaver" in your training scripts and network files, and everything else stays the same:
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/trevin-lee/beaver/main/docs/assets/demo.gif" alt="VS Code on a particle_transformer checkout: train_JetClass.sh runs with weaver at 6,219 jets/s; Replace in Files swaps weaver for beaver in 18 places across 7 files; the same command then runs at 9,427 jets/s" width="100%">
+</p>
+<sub>PFN from ParT's <code>train_JetClass.sh</code> on the JetClass files, one GTX 1080 Ti. The terminal replays real runs of the same command, sped up 6×, each up to its epoch summary. Made with <a href="https://github.com/trevin-lee/reelscript">reelscript</a>.</sub>
 
 ## Switching from weaver
 
@@ -40,6 +54,11 @@ Beaver keeps weaver's data pipeline and changes how it runs:
 
 Models whose data loading is the bottleneck (PFN, P-CNN, and any model on a fast GPU) train about twice as fast. Models whose GPU compute is the bottleneck (ParT, ParticleNet) train at the same speed, and their validation and test phases still run faster.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/trevin-lee/beaver/main/docs/assets/speed-dark.svg">
+  <img src="https://raw.githubusercontent.com/trevin-lee/beaver/main/docs/assets/speed-light.svg" alt="Speed with beaver relative to weaver on one NVIDIA A10. Training: PFN 2.12x, P-CNN 2.05x, ParticleNet 1.00x, ParT 0.97x. Validation: PFN 2.90x, P-CNN 2.02x, ParticleNet 1.23x, ParT 1.51x." width="100%">
+</picture>
+
 **ParT's `train_JetClass.sh` on the real JetClass files, 1 GPU (NVIDIA A10), `--num-workers 2`:**
 
 | model | weaver (jets/s) | beaver (jets/s) | training | validation | peak memory |
@@ -51,6 +70,8 @@ Models whose data loading is the bottleneck (PFN, P-CNN, and any model on a fast
 
 - **Training** speed is jets/s in the second epoch, the mean of two rounds.
 - **`--predict` on 1M test jets:** PFN 2.11× faster, ParT 1.21× faster.
+- **1 GTX 1080 Ti** (the demo above): PFN 6,219 → 9,427 jets/s, 1.52× faster.
+
 **Multi-GPU: `DDP_NGPUS=6 ./train_JetClass.sh`, full features, 6× GTX 1080 Ti sharing 40 CPUs, JetClass ROOT files on NFS:**
 
 | model | weaver (jets/s per GPU) | beaver (jets/s per GPU) | training, epoch 1 / 2 | validation, epoch 1 / 2 |
