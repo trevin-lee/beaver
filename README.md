@@ -51,6 +51,7 @@ Beaver keeps weaver's data pipeline and changes how it runs:
 - **Whole batches:** the DataLoader workers build whole batches instead of single jets.
 - **Rust kernels:** padding, standardization and stacking run in parallel Rust kernels (`beaver-hep-native`). Without them, beaver runs weaver's own kernel.
 - **ROOT files stay open:** files are kept open between fetches instead of being reopened and re-parsed every time.
+- **ROOT baskets decoded in Rust:** with `beaver-hep-native`, the baskets of numeric branches (flat values, `std::vector`, `T[n]` arrays; ZLIB, LZ4 or ZSTD) are read, decompressed and decoded in parallel, 3.5–5× faster than uproot on JetClass, with identical arrays. uproot still reads each file's metadata and any branch it doesn't cover.
 
 Models whose data loading is the bottleneck (PFN, P-CNN, and any model on a fast GPU) train about twice as fast. Models whose GPU compute is the bottleneck (ParT, ParticleNet) train at the same speed, and their validation and test phases still run faster.
 
@@ -123,8 +124,9 @@ Beaver keeps weaver's behaviour everywhere else, including its limitations:
 | `BEAVER_BACKEND` | `auto` | `rust` (beaver-hep-native) or `weaver` (weaver's own kernel); `auto` uses Rust if `beaver-hep-native` is installed. Both give identical results. |
 | `BEAVER_WORKER_THREADS` | CPUs ÷ workers | Rust threads per DataLoader worker. CPU training uses 1 to leave the cores to PyTorch. |
 | `RAYON_NUM_THREADS` | | Overrides the Rust thread count everywhere. |
+| `BEAVER_ROOT_READER` | `auto` | `rust` decodes ROOT baskets in beaver-hep-native, `uproot` reads them with uproot as weaver does; `auto` uses Rust if it is installed and `BEAVER_BACKEND` is not `weaver`. Both give identical arrays. |
 | `BEAVER_KEEP_FILES_OPEN` | `1` | `0` reopens ROOT files on every fetch, as weaver does. |
-| `BEAVER_MAX_OPEN_FILES` | half the open-file limit, at most 4096 | ROOT files kept open per process. Each holds its TTree index in memory, about 1.5 MB for a JetClass file, so lower this when memory is tight. |
+| `BEAVER_MAX_OPEN_FILES` | half the open-file limit, at most 4096 | ROOT files kept open per process. Each holds its TTree index in memory, about 1.5 MB for a JetClass file (0.2 MB more with the Rust ROOT reader's basket table), so lower this when memory is tight. |
 | `BEAVER_LOADER` | `batches` | `samples` restores weaver's per-jet DataLoader, for comparison. |
 
 ## Beaver's own YAML mode
@@ -158,6 +160,7 @@ cd native && cargo test --release
 
 - `tests/weaver_compat` runs weaver and beaver side by side. It skips when weaver-core or the particle_transformer checkout is missing, and CI sets `BEAVER_COMPAT_REQUIRED=1` so those skips fail instead.
 - Kernel and dataset tests run against both backends and check that Rust matches weaver's kernel bit for bit.
+- ROOT reader tests check that the Rust basket decoder matches uproot bit for bit, on files written by ROOT (`std::vector` and `T[n]` branches of every numeric type, each compression algorithm; `tests/data/make_root_fixtures.py`) and by uproot, and that XZ, embedded baskets and corrupt baskets fall back to uproot or raise as uproot does.
 - `tests/weaver_compat/test_fuzz.py` generates random data configs, files and loader options (empty files and jets, NaN and ±inf, float64 and integer columns, chained `new_variables`, selections, reweighting, workers) and requires beaver's batches to equal weaver's whenever weaver succeeds. CI runs 30 cases; `BEAVER_FUZZ_EXAMPLES=250 BEAVER_FUZZ_SHARDS=8 pytest tests/weaver_compat/test_fuzz.py -n 8` runs a long campaign.
 - Fault tests check that damaged or deleted files, killed workers, interrupted checkpoint saves, uneven DDP ranks and a low open-file limit end in a clear error or a correct result, never a hang, and that bad input to the Rust extension (including truncated and bit-flipped Parquet files) raises a Python exception instead of panicking or aborting.
 - CI runs ruff, clippy, `cargo test`, and pytest on Python 3.10 and 3.12 with each backend and on 3.14 with Rust, on Linux and on macOS (where DataLoader workers use `spawn`), and builds wheels for Python 3.10–3.14 on Linux (x86_64, aarch64) and macOS (arm64). It also runs the suite in an environment with only beaver installed, to catch any dependency that only weaver brings in.

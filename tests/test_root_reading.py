@@ -105,6 +105,6 @@ def test_kept_open_files_hold_no_arrays(root_files):
     for start in (0.0, 0.25, 0.5):
         for f in root_files:
             fileio._read_root(f, BRANCHES, load_range=(start, start + 0.25))
-    for f, tree, _ in fileio._OPEN_TREES.values():
+    for f, tree, *_ in fileio._OPEN_TREES.values():
         assert f.file.array_cache is None
         assert tree.file.array_cache is None

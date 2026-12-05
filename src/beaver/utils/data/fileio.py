@@ -11,6 +11,7 @@ import tqdm
 import traceback
 from .tools import _concat
 from ..logger import _logger, warn_n_times
+from ...data import root as _root  # beaver
 
 
 def _read_hdf5(filepath, branches, load_range=None):
@@ -35,7 +36,9 @@ def _read_hdf5(filepath, branches, load_range=None):
 # Each kept tree holds its basket index in memory (~1.5 MB for a JetClass file, 52 branches x 500
 # baskets), so BEAVER_MAX_OPEN_FILES can cap the count lower to bound memory.
 # BEAVER_KEEP_FILES_OPEN=0 restores weaver's open-per-fetch behaviour. Same rows, same arrays.
-_OPEN_TREES = collections.OrderedDict()  # (path, treename) -> [file, tree, {branches: names}]
+# beaver: on kept-open trees, plain numeric branches are decoded by beaver_native's basket reader
+# (beaver/data/root.py); BEAVER_ROOT_READER=uproot reads them with uproot as before.
+_OPEN_TREES = collections.OrderedDict()  # (path, treename) -> [file, tree, {branches: names}, {branch: Rust spec}]
 _OPEN_TREES_PID = None
 
 
@@ -97,7 +100,7 @@ def _open_tree(filepath, treename):
     except Exception:
         f.close()
         raise
-    entry = _OPEN_TREES[key] = [f, tree, {}]
+    entry = _OPEN_TREES[key] = [f, tree, {}, {}]
     while len(_OPEN_TREES) > _max_open_files():
         _OPEN_TREES.popitem(last=False)[1][0].close()
     return entry
@@ -125,6 +128,8 @@ def _read_root(filepath, branches, load_range=None, treename=None, branch_magic=
             start, stop = None, None
         names = _exact_branch_names(entry, branches)
         if names is not None:
+            if _root.enabled():  # beaver: baskets decoded in parallel in Rust
+                return _root.read(tree, names, start, stop, entry[3])
             return tree.arrays(names, entry_start=start, entry_stop=stop)
         return tree.arrays(filter_name=branches, entry_start=start, entry_stop=stop)
     return _read_root_reopen(filepath, branches, load_range, treename, branch_magic)

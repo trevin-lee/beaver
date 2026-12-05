@@ -6,6 +6,7 @@ from ._core import (
     pad_and_stack,
     parquet_num_rows,
     read_parquet,
+    read_root,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "pad_and_stack",
     "parquet_num_rows",
     "read_parquet",
+    "read_root",
 ]

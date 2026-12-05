@@ -22,6 +22,11 @@ rayon = "1.12"
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "lz4"] }
 arrow-array = "60"
 arrow-schema = "60"
+# ROOT basket decompression (beaver_native.read_root)
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-decode"] }
+zstd = { version = "0.14", default-features = false }
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
 [profile.release]
 lto = "fat"

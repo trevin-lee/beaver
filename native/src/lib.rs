@@ -3,6 +3,7 @@
 pub mod expr;
 pub mod kernels;
 pub mod reader;
+pub mod root;
 
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +44,7 @@ mod python {
     use crate::kernels::{pad_and_stack_into, validate, VarParams};
     use crate::pool;
     use crate::reader::{self, Column};
+    use crate::root;
     use numpy::{IntoPyArray, PyArray1, PyArray3, PyArrayMethods, PyReadonlyArray1};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
@@ -168,6 +170,60 @@ mod python {
             .collect())
     }
 
+    type RootSpec<'py> = (
+        PyReadonlyArray1<'py, i64>,
+        PyReadonlyArray1<'py, i64>,
+        PyReadonlyArray1<'py, i64>,
+        usize,
+        bool,
+        usize,
+    );
+    type RootOut<'py> = (Bound<'py, PyAny>, Option<Bound<'py, PyArray1<i64>>>);
+
+    /// Decode entries ``start..stop`` of ROOT branches, baskets in parallel.
+    ///
+    /// Each spec is (basket seeks, basket sizes, basket first entries + total, itemsize, jagged,
+    /// header_bytes). Returns (values, offsets_or_None) per branch; values are uint8/16/32/64 of
+    /// the item's width in native byte order, for the caller to view as the branch's dtype.
+    #[pyfunction]
+    fn read_root<'py>(
+        py: Python<'py>,
+        path: String,
+        specs: Vec<RootSpec<'py>>,
+        start: i64,
+        stop: i64,
+    ) -> PyResult<Vec<RootOut<'py>>> {
+        let err = |e: numpy::AsSliceError| PyValueError::new_err(e.to_string());
+        let specs: Vec<root::BranchSpec> = specs
+            .iter()
+            .map(|(seeks, nbytes, entries, itemsize, jagged, header_bytes)| {
+                Ok(root::BranchSpec {
+                    seeks: seeks.as_slice().map_err(err)?.to_vec(),
+                    nbytes: nbytes.as_slice().map_err(err)?.to_vec(),
+                    entries: entries.as_slice().map_err(err)?.to_vec(),
+                    itemsize: *itemsize,
+                    jagged: *jagged,
+                    header_bytes: *header_bytes,
+                })
+            })
+            .collect::<PyResult<_>>()?;
+        let cols = py
+            .detach(|| pool().install(|| root::read(&path, &specs, start, stop)))
+            .map_err(PyValueError::new_err)?;
+        Ok(cols
+            .into_iter()
+            .map(|c| {
+                let values = match c.values {
+                    root::Values::U8(v) => v.into_pyarray(py).into_any(),
+                    root::Values::U16(v) => v.into_pyarray(py).into_any(),
+                    root::Values::U32(v) => v.into_pyarray(py).into_any(),
+                    root::Values::U64(v) => v.into_pyarray(py).into_any(),
+                };
+                (values, c.offsets.map(|o| o.into_pyarray(py)))
+            })
+            .collect())
+    }
+
     type ExprIn<'py> = (
         String,
         PyReadonlyArray1<'py, f32>,
@@ -262,6 +318,7 @@ mod python {
         m.add_function(wrap_pyfunction!(num_threads, m)?)?;
         m.add_function(wrap_pyfunction!(parquet_num_rows, m)?)?;
         m.add_function(wrap_pyfunction!(read_parquet, m)?)?;
+        m.add_function(wrap_pyfunction!(read_root, m)?)?;
         m.add_function(wrap_pyfunction!(eval_program, m)?)?;
         Ok(())
     }

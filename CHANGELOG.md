@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- ROOT baskets are decoded in Rust (`beaver-hep-native`): read, decompressed and decoded in parallel without the GIL, with arrays identical to uproot's. On JetClass, reading is 3.5× faster on one thread and 4.8× on four; one data-loading process delivers 47k jets/s instead of 23k; PFN trains at 11.3k jets/s instead of 9.2k on a GTX 1080 Ti (6.2k with weaver). Branches the decoder doesn't cover (other types, embedded baskets, XZ, remote files) are read by uproot as before. `BEAVER_ROOT_READER=uproot` turns it off.
+
 ## 0.1.1
 
 Fixes found by new adversarial tests (random configs compared with weaver, fault injection, resource limits):
