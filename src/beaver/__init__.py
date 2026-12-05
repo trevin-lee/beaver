@@ -1,4 +1,4 @@
-"""Beaver - Better Weaver for HEP ML training."""
+"""beaver: a drop-in replacement for weaver-core, for HEP ML training."""
 
 __version__ = "0.1.0"
 

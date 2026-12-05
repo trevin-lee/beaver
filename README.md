@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/trevin-lee/beaver/main/docs/assets/banner.svg" alt="beaver: Better Weaver, a drop-in replacement for weaver-core" width="100%">
+  <img src="https://raw.githubusercontent.com/trevin-lee/beaver/main/docs/assets/banner.svg" alt="beaver: a drop-in replacement for weaver-core" width="100%">
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
   <a href="https://github.com/trevin-lee/beaver/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-5d5148" alt="MIT license"></a>
 </p>
 
-**Better Weaver.** A drop-in replacement for [weaver-core](https://github.com/hqucms/weaver-core) 0.5.5. It takes the same command line, data configs and network files, gives the same results, and loads data faster. It also fixes weaver bugs that stop multi-GPU runs, small validation sets and macOS workers.
+beaver builds on [weaver-core](https://github.com/hqucms/weaver-core) by Huilin Qu and is a drop-in replacement for its 0.5.5 release. It takes the same command line, data configs and network files, gives the same results, and loads data faster. It also includes [a few fixes](#fixes-relative-to-weaver-core-055) for multi-GPU runs, small validation sets and macOS workers.
 
 Replace "weaver" with "beaver" in your training scripts and network files, and everything else stays the same:
 
@@ -98,7 +98,7 @@ In both runs weaver's test phase deadlocked (NCCL timeout after 10 minutes) and 
 
 With tiny fetches (a few hundred jets per file), Parquet loading is limited by decoding whole row groups, which both packages must do.
 
-## Weaver bugs beaver fixes
+## Fixes relative to weaver-core 0.5.5
 
 | weaver 0.5.5 | beaver |
 |---|---|

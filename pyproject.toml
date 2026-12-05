@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "beaver-hep"
 version = "0.1.1"
-description = "Better Weaver - HEP ML training framework"
+description = "Drop-in replacement for weaver-core, the HEP ML training framework"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
