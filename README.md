@@ -51,6 +51,15 @@ Models whose data loading is the bottleneck (PFN, P-CNN, and any model on a fast
 
 - **Training** speed is jets/s in the second epoch, the mean of two rounds.
 - **`--predict` on 1M test jets:** PFN 2.11× faster, ParT 1.21× faster.
+**Multi-GPU: `DDP_NGPUS=6 ./train_JetClass.sh`, full features, 6× GTX 1080 Ti sharing 40 CPUs, JetClass ROOT files on NFS:**
+
+| model | weaver (jets/s per GPU) | beaver (jets/s per GPU) | training, epoch 1 / 2 | validation, epoch 1 / 2 |
+|---|---|---|---|---|
+| PFN | 5,563 / 5,797 | 9,822 / 11,649 | **1.77× / 2.01×** | 1.57× / 1.83× |
+| ParT | 693 / 710 | 698 / 705 | 1.01× / 0.99× | 1.17× / 1.00× |
+
+In both runs weaver's test phase deadlocked (NCCL timeout after 10 minutes) and wrote no predictions; beaver wrote them.
+
 - **Data loading alone** (1000 files, `--fetch-step 0.01`, 16 CPUs): 2.48×, 2.47× and 2.29× faster with 1, 2 and 4 workers, and the first batch arrives sooner (with 4 workers, 18 s → 14 s).
 
 **CPU only (`tests/weaver_compat/test_speed.py`, 16 CPUs, synthetic files laid out like JetClass):**
