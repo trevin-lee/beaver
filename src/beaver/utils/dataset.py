@@ -10,11 +10,14 @@ consume ``np.random`` in the same order, so the same seed gives the same samples
   ``DataLoader(batch_size=..., drop_last=...)`` would assemble from the per-sample stream -- without
   per-sample Python overhead. Use it with ``DataLoader(dataset, batch_size=None)``;
 - in a DataLoader worker the Rust kernels' thread pool is sized so the workers share the machine
-  instead of each starting one thread per core (``_size_worker_threads``).
+  instead of each starting one thread per core (``_size_worker_threads``);
+- the per-epoch read plan is computed with array operations (``_n_div_d_sep``), and its debug
+  listing is built only when debug logging is on.
 """
 
 import copy
 import json
+import logging
 import math
 import os
 from concurrent.futures.thread import ThreadPoolExecutor
@@ -417,6 +420,16 @@ def _collate_batch(pieces, data_config):
     return X, y, Z
 
 
+def _n_div_d_sep(n, d):
+    """Loading status of n files after each of d splits (weaver's n_div_d_sep).
+
+    e.g. n=5, d=3 loads 5/3 files per split:
+    [[0, 0, 0, 0, 0], [1, 2/3, 0, 0, 0], [1, 1, 1, 1/3, 0], [1, 1, 1, 1, 1]].
+    beaver: one array op instead of an np.clip call per element; the values are identical.
+    """
+    return np.clip(np.arange(d + 1)[:, None] * n / d - np.arange(n), 0, 1)
+
+
 class _SimpleIter:
     r"""_SimpleIter
 
@@ -494,14 +507,6 @@ class _SimpleIter:
         else:
             self.load_filelist_and_ranges = []
 
-            def n_div_d_sep(n, d):
-                # for n files with split_num=d, return the loading status for n files
-                # e.g., n=5, d=3, each time it should load 5/3 files, so the status is:
-                # [[0, 0, 0, 0, 0], [1, 2/3, 0, 0, 0], [1, 1, 1, 1/3, 0], [1, 1, 1, 1, 1]]
-                return np.array(
-                    [[np.clip(n * di / d - ni, 0, 1) for ni in range(n)] for di in range(d + 1)]
-                )
-
             for start_pos, end_pos in (
                 r for lr in self.load_ranges for r in _split_load_range(lr, self._fetch_step)
             ):
@@ -509,7 +514,7 @@ class _SimpleIter:
                 _load_filelist_and_ranges = [([], []) for _ in range(self.split_num)]
                 for _, files in self.file_dict.items():
                     n_files = len(files)
-                    n_div_d_sep_array = n_div_d_sep(n_files, self.split_num)
+                    n_div_d_sep_array = _n_div_d_sep(n_files, self.split_num)
                     for d in range(self.split_num):
                         # the dth split of the ith iteration loading range (start_pos, start_pos + delta)
                         _files, _ranges = _load_filelist_and_ranges[d]
@@ -543,15 +548,17 @@ class _SimpleIter:
             "\n".join(self.filelist[:3]) + ("\n ... " + self.filelist[-1] if self.filelist else ""),
         )
 
-        debug_text = "Load filelist and ranges in each iteration:\n"
-        for i, (filelist, load_ranges) in enumerate(self.load_filelist_and_ranges):
-            debug_text += "Iter %d:\n" % i
-            for f, r in zip(filelist, load_ranges):
-                debug_text += "  - %s with load_range=%s\n" % (
-                    str(f),
-                    str((round(r[0], 6), round(r[1], 6))),
-                )
-        _logger.debug(debug_text)
+        # beaver: build the text only when it is logged
+        if _logger.logger.isEnabledFor(logging.DEBUG):
+            debug_text = "Load filelist and ranges in each iteration:\n"
+            for i, (filelist, load_ranges) in enumerate(self.load_filelist_and_ranges):
+                debug_text += "Iter %d:\n" % i
+                for f, r in zip(filelist, load_ranges):
+                    debug_text += "  - %s with load_range=%s\n" % (
+                        str(f),
+                        str((round(r[0], 6), round(r[1], 6))),
+                    )
+            _logger.debug(debug_text)
 
         _logger.info(
             "Restarted DataIter %s, load_ranges=%s, file_list:\n%s"

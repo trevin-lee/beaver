@@ -67,3 +67,16 @@ def test_split_chunks_tile_the_file_exactly():
     bounds = [to_entries(r, n) for r in split_load_range((0.0, 1.0), 0.01)]
     assert bounds[0][0] == 0 and bounds[-1][1] == n
     assert all(b0[1] == b1[0] for b0, b1 in zip(bounds, bounds[1:]))
+
+
+@pytest.mark.parametrize("d", [1, 2, 3, 5, 7, 12])
+def test_split_plan_matches_weavers_elementwise_loop(d):
+    from beaver.utils.dataset import _n_div_d_sep
+
+    for n in range(1, 60):
+        weaver = np.array(
+            [[np.clip(n * di / d - ni, 0, 1) for ni in range(n)] for di in range(d + 1)]
+        )
+        ours = _n_div_d_sep(n, d)
+        assert ours.dtype == weaver.dtype and ours.shape == weaver.shape
+        assert np.array_equal(ours, weaver), (n, d)
