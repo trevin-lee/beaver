@@ -38,13 +38,31 @@ pub fn pool() -> Arc<rayon::ThreadPool> {
     }
 }
 
+/// A zero-filled `Vec<f32>` from `calloc`, or None if it can't be allocated.
+///
+/// Large zeroed allocations come straight from the OS as untouched zero pages, so the kernel's
+/// parallel fill is the first write to each page; `vec.resize(n, 0.0)` would instead zero (and
+/// page-fault) the whole output on one thread first, which took most of the kernel's time.
+pub fn zeroed_f32(n: usize) -> Option<Vec<f32>> {
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<f32>(n).ok()?;
+    // SAFETY: layout has non-zero size; a non-null result is n zeroed f32s (all-zero bits are
+    // 0.0) allocated by the global allocator with exactly this layout, as from_raw_parts needs
+    unsafe {
+        let p = std::alloc::alloc_zeroed(layout) as *mut f32;
+        (!p.is_null()).then(|| Vec::from_raw_parts(p, n, n))
+    }
+}
+
 #[cfg(feature = "python")]
 mod python {
     use crate::expr::{Env, Instr, Val};
     use crate::kernels::{pad_and_stack_into, validate, VarParams};
-    use crate::pool;
     use crate::reader::{self, Column};
     use crate::root;
+    use crate::{pool, zeroed_f32};
     use numpy::{IntoPyArray, PyArray1, PyArray3, PyArrayMethods, PyReadonlyArray1};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
@@ -120,13 +138,11 @@ mod python {
             .checked_mul(nvars)
             .and_then(|n| n.checked_mul(length))
             .ok_or_else(|| PyValueError::new_err("padded output size overflows"))?;
-        let mut out: Vec<f32> = Vec::new();
-        out.try_reserve_exact(total).map_err(|_| {
+        let mut out = zeroed_f32(total).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "cannot allocate the padded output ({nout} x {nvars} x {length} float32)"
             ))
         })?;
-        out.resize(total, 0.0);
         py.detach(|| {
             pool().install(|| {
                 pad_and_stack_into(&mut out, &slices, offsets, &params, length, wrap, order)

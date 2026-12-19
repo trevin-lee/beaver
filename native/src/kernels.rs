@@ -136,6 +136,26 @@ fn fill_row(dst: &mut [f32], src: &[f32], p: &VarParams, wrap: bool) {
     }
 }
 
+const PREFETCH_ROWS_AHEAD: usize = 8;
+
+/// Hint the CPU to start loading `c[at..]` (a no-op off x86_64, or out of range).
+#[inline(always)]
+fn prefetch(c: &[f32], at: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if at < c.len() {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: prefetch never faults and reads nothing; the address is inside `c`
+        unsafe {
+            let p = c.as_ptr().add(at) as *const i8;
+            _mm_prefetch::<_MM_HINT_T0>(p);
+            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(128));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (c, at);
+}
+
 /// Run the kernel into `out` (len = nout * nvars * length), parallel over output rows.
 pub fn pad_and_stack_into(
     out: &mut [f32],
@@ -155,6 +175,16 @@ pub fn pad_and_stack_into(
         .with_min_len(64)
         .enumerate()
         .for_each(|(r, row)| {
+            // rows taken in a shuffled order (a batch) sit far apart in every content buffer, so
+            // each would wait on memory; start loading a later row's values now
+            if let Some(o) = row_order {
+                if let Some(&ahead) = o.get(r + PREFETCH_ROWS_AHEAD) {
+                    let a = offsets[ahead as usize] as usize;
+                    for c in contents {
+                        prefetch(c, a);
+                    }
+                }
+            }
             let i = row_order.map_or(r, |o| o[r] as usize);
             let (a, b) = (offsets[i] as usize, offsets[i + 1] as usize);
             for (v, dst) in row.chunks_exact_mut(length).enumerate() {
