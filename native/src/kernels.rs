@@ -110,29 +110,80 @@ pub fn validate(
     }
 }
 
+/// `transform` with its per-variable flags fixed at compile time, so the loop over a row's values
+/// has no branches on them and can vectorize. Same results as `transform`.
+#[inline(always)]
+fn transform_fixed<const CENTER: bool, const KEEP_INF: bool>(x: f32, p: &VarParams) -> f32 {
+    let mut v = x;
+    if CENTER {
+        v = (v - p.center) * p.scale;
+        v = if v < p.lo {
+            p.lo
+        } else if v > p.hi {
+            p.hi
+        } else {
+            v
+        };
+    }
+    if v.is_nan() {
+        0.0
+    } else if KEEP_INF {
+        v
+    } else if v == f32::INFINITY {
+        f32::MAX
+    } else if v == f32::NEG_INFINITY {
+        -f32::MAX
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+fn map_fixed<const CENTER: bool, const KEEP_INF: bool>(
+    dst: &mut [f32],
+    src: &[f32],
+    p: &VarParams,
+) {
+    for (d, &x) in dst.iter_mut().zip(src) {
+        *d = transform_fixed::<CENTER, KEEP_INF>(x, p);
+    }
+}
+
+/// dst[j] = transform(src[j]) over the shorter of the two.
 #[inline]
-fn fill_row(dst: &mut [f32], src: &[f32], p: &VarParams, wrap: bool) {
+fn map_values(dst: &mut [f32], src: &[f32], p: &VarParams) {
+    match (p.do_center, p.keep_inf) {
+        (true, true) => map_fixed::<true, true>(dst, src, p),
+        (true, false) => map_fixed::<true, false>(dst, src, p),
+        (false, true) => map_fixed::<false, true>(dst, src, p),
+        (false, false) => map_fixed::<false, false>(dst, src, p),
+    }
+}
+
+/// One output row of one variable. `zeroed`: `dst` already holds +0.0 everywhere, so padding with
+/// +0.0 needs no writes (most of a padded output is padding).
+#[inline]
+fn fill_row(dst: &mut [f32], src: &[f32], p: &VarParams, wrap: bool, zeroed: bool) {
     let length = dst.len();
     let n = src.len();
+    let m = n.min(length);
     if wrap {
         if n == 0 {
-            dst.fill(0.0);
+            if !zeroed {
+                dst.fill(0.0);
+            }
             return;
         }
-        let m = n.min(length);
-        for j in 0..m {
-            dst[j] = transform(src[j], p);
-        }
+        map_values(&mut dst[..m], &src[..m], p);
         // cycle the transformed prefix (only reached when n < length, so j % n < m)
         for j in m..length {
             dst[j] = dst[j % n];
         }
     } else {
-        let m = n.min(length);
-        for j in 0..m {
-            dst[j] = transform(src[j], p);
+        map_values(&mut dst[..m], &src[..m], p);
+        if !(zeroed && p.pad_value.to_bits() == 0) {
+            dst[m..].fill(p.pad_value);
         }
-        dst[m..].fill(p.pad_value);
     }
 }
 
@@ -157,6 +208,8 @@ fn prefetch(c: &[f32], at: usize) {
 }
 
 /// Run the kernel into `out` (len = nout * nvars * length), parallel over output rows.
+/// `out_zeroed`: `out` is all +0.0 already (e.g. fresh from `calloc`), so zero padding is skipped.
+#[allow(clippy::too_many_arguments)]
 pub fn pad_and_stack_into(
     out: &mut [f32],
     contents: &[&[f32]],
@@ -165,6 +218,7 @@ pub fn pad_and_stack_into(
     length: usize,
     wrap: bool,
     row_order: Option<&[i64]>,
+    out_zeroed: bool,
 ) {
     let nvars = contents.len();
     let row_size = nvars * length;
@@ -188,7 +242,7 @@ pub fn pad_and_stack_into(
             let i = row_order.map_or(r, |o| o[r] as usize);
             let (a, b) = (offsets[i] as usize, offsets[i + 1] as usize);
             for (v, dst) in row.chunks_exact_mut(length).enumerate() {
-                fill_row(dst, &contents[v][a..b], &params[v], wrap);
+                fill_row(dst, &contents[v][a..b], &params[v], wrap, out_zeroed);
             }
         });
 }
@@ -271,19 +325,41 @@ mod tests {
                 for k in (3..total).step_by(11) {
                     c2[k] = f32::INFINITY;
                 }
-                let contents: Vec<&[f32]> = vec![&c1, &c2, &c2];
+                for k in (5..total).step_by(13) {
+                    c2[k] = f32::NEG_INFINITY;
+                }
+                let contents: Vec<&[f32]> = vec![&c1, &c2, &c2, &c2, &c2, &c1];
+                let mut keep = p(Some(0.5), 1.5, 0.0);
+                keep.keep_inf = true;
+                let mut keep_raw = p(None, 1.0, 2.0);
+                keep_raw.keep_inf = true;
+                let mut crossed = p(Some(0.0), 1.0, 0.0); // min > max
+                crossed.lo = 3.0;
+                crossed.hi = -3.0;
                 let params = vec![
                     p(Some(1.7), 0.7, 0.0),
                     p(None, 1.0, -1.0),
-                    p(Some(0.0), 2.0, 3.0),
+                    p(Some(0.0), 2.0, -0.0), // -0.0 padding must still be written
+                    keep,
+                    keep_raw,
+                    crossed,
                 ];
                 let nout = validate(&contents, &offsets, &params, None).unwrap();
-                let mut out = vec![0.0; nout * 3 * length];
-                pad_and_stack_into(&mut out, &contents, &offsets, &params, length, wrap, None);
                 let expect = naive(&contents, &offsets, &params, length, wrap);
-                assert_eq!(out.len(), expect.len());
-                for (x, y) in out.iter().zip(expect.iter()) {
-                    assert_eq!(x.to_bits(), y.to_bits(), "wrap={wrap} length={length}");
+                for zeroed in [false, true] {
+                    // not zeroed: start from garbage, so every value must be written
+                    let mut out = vec![if zeroed { 0.0 } else { 7.25 }; nout * 6 * length];
+                    pad_and_stack_into(
+                        &mut out, &contents, &offsets, &params, length, wrap, None, zeroed,
+                    );
+                    assert_eq!(out.len(), expect.len());
+                    for (x, y) in out.iter().zip(expect.iter()) {
+                        assert_eq!(
+                            x.to_bits(),
+                            y.to_bits(),
+                            "wrap={wrap} length={length} zeroed={zeroed}"
+                        );
+                    }
                 }
             }
         }
@@ -297,7 +373,16 @@ mod tests {
         let order = vec![2i64, 0, 1, 2];
         let n = validate(&[&c], &offsets, &params, Some(&order)).unwrap();
         let mut out = vec![0.0; n * 4];
-        pad_and_stack_into(&mut out, &[&c], &offsets, &params, 4, false, Some(&order));
+        pad_and_stack_into(
+            &mut out,
+            &[&c],
+            &offsets,
+            &params,
+            4,
+            false,
+            Some(&order),
+            false,
+        );
         assert_eq!(
             out,
             vec![4.0, 5.0, 6.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 3.0, 0.0, 0.0, 4.0, 5.0, 6.0, 0.0]
@@ -310,7 +395,7 @@ mod tests {
         let offsets = vec![0i64, 3, 3];
         let params = vec![p(None, 1.0, 9.0)];
         let mut out = vec![-1.0; 2 * 7];
-        pad_and_stack_into(&mut out, &[&c], &offsets, &params, 7, true, None);
+        pad_and_stack_into(&mut out, &[&c], &offsets, &params, 7, true, None, false);
         assert_eq!(
             out,
             vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]

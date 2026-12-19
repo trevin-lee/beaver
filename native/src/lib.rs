@@ -56,14 +56,65 @@ pub fn zeroed_f32(n: usize) -> Option<Vec<f32>> {
     }
 }
 
+/// Recycled output buffers for the pad kernel, per process.
+///
+/// A fresh buffer costs the OS zeroing every page on first touch, about as long as the kernel's
+/// own work on JetClass-sized fetches. When numpy frees a padded array its buffer comes back here
+/// instead, and the next fetch of a similar size writes into it. Reused buffers hold stale values,
+/// so the kernel then writes every value (`out_zeroed = false`).
+static BUFFERS: Mutex<(u32, Vec<Vec<f32>>)> = Mutex::new((0, Vec::new()));
+const POOL_MAX_BUFFERS: usize = 8;
+const POOL_MAX_BYTES: usize = 1 << 30;
+
+/// A buffer of `n` values: a recycled one (stale contents, `false`) or a fresh zeroed one
+/// (`true`). None if it can't be allocated.
+pub fn take_buffer(n: usize) -> Option<(Vec<f32>, bool)> {
+    {
+        let mut guard = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        let pid = std::process::id();
+        if guard.0 != pid {
+            *guard = (pid, Vec::new()); // a forked child: its copies of the parent's buffers go
+        }
+        // the smallest buffer that fits, if it isn't much larger than needed
+        let best = guard
+            .1
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= n && b.capacity() <= n + n / 4 + (1 << 20))
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i);
+        if let Some(i) = best {
+            let mut b = guard.1.swap_remove(i);
+            drop(guard);
+            b.truncate(n);
+            b.resize(n, 0.0);
+            return Some((b, false));
+        }
+    }
+    zeroed_f32(n).map(|b| (b, true))
+}
+
+/// Keep `buf` for a later `take_buffer`, if the pool has room; else free it.
+pub fn give_back(buf: Vec<f32>) {
+    let mut guard = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    let pid = std::process::id();
+    if guard.0 != pid {
+        *guard = (pid, Vec::new());
+    }
+    let held: usize = guard.1.iter().map(|b| b.capacity() * 4).sum();
+    if guard.1.len() < POOL_MAX_BUFFERS && held + buf.capacity() * 4 <= POOL_MAX_BYTES {
+        guard.1.push(buf);
+    }
+}
+
 #[cfg(feature = "python")]
 mod python {
     use crate::expr::{Env, Instr, Val};
     use crate::kernels::{pad_and_stack_into, validate, VarParams};
     use crate::reader::{self, Column};
     use crate::root;
-    use crate::{pool, zeroed_f32};
-    use numpy::{IntoPyArray, PyArray1, PyArray3, PyArrayMethods, PyReadonlyArray1};
+    use crate::{give_back, pool, take_buffer};
+    use numpy::{IntoPyArray, PyArray1, PyArray3, PyReadonlyArray1};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
     use std::borrow::Cow;
@@ -138,17 +189,40 @@ mod python {
             .checked_mul(nvars)
             .and_then(|n| n.checked_mul(length))
             .ok_or_else(|| PyValueError::new_err("padded output size overflows"))?;
-        let mut out = zeroed_f32(total).ok_or_else(|| {
+        let (mut out, zeroed) = take_buffer(total).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "cannot allocate the padded output ({nout} x {nvars} x {length} float32)"
             ))
         })?;
         py.detach(|| {
             pool().install(|| {
-                pad_and_stack_into(&mut out, &slices, offsets, &params, length, wrap, order)
+                pad_and_stack_into(
+                    &mut out, &slices, offsets, &params, length, wrap, order, zeroed,
+                )
             })
         });
-        out.into_pyarray(py).reshape([nout, nvars, length])
+        let ptr = out.as_ptr();
+        let owner = Bound::new(py, PooledBuffer { buf: Some(out) })?;
+        // SAFETY: the view covers exactly the `total` values of `buf`, which `owner` keeps alive
+        // and never reallocates until it is dropped; numpy holds `owner` as the array's base
+        let view =
+            unsafe { numpy::ndarray::ArrayView3::from_shape_ptr((nout, nvars, length), ptr) };
+        Ok(unsafe { PyArray3::borrow_from_array(&view, owner.into_any()) })
+    }
+
+    /// Owns a padded output; numpy arrays borrow its memory, which goes back to the buffer pool
+    /// when the last of them is freed.
+    #[pyclass(frozen)]
+    struct PooledBuffer {
+        buf: Option<Vec<f32>>,
+    }
+
+    impl Drop for PooledBuffer {
+        fn drop(&mut self) {
+            if let Some(b) = self.buf.take() {
+                give_back(b);
+            }
+        }
     }
 
     /// Number of rows in a parquet file (from the footer).

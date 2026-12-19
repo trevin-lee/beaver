@@ -253,3 +253,34 @@ def test_backends_agree_bit_for_bit_on_edge_cases(mode, keep_inf):
             for b in ("weaver", "rust")
         )
         np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.skipif("rust" not in BACKENDS, reason="needs beaver_native")
+@pytest.mark.parametrize("mode", ["constant", "wrap"])
+def test_recycled_output_buffers_hold_no_stale_values(mode):
+    """The Rust kernel reuses freed outputs' memory; every value of a reused buffer is rewritten."""
+    import gc
+
+    rng = np.random.default_rng(9)
+    kept = []
+    for i in range(30):
+        n = int(rng.integers(150, 260))  # sizes close enough for buffers to be reused
+        counts = rng.integers(0, 20, n)
+        if i % 3 == 0:
+            counts[:] = 0  # all padding: stale values would show through
+        offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+        contents = [rng.normal(0, 4, offsets[-1]).astype(np.float32) for _ in range(3)]
+        params = [
+            VarParams(center=0.2, scale=1.5, pad_value=float(rng.choice([0.0, -0.0, 2.5]))),
+            VarParams(center=None, pad_value=0.0),
+            VarParams(center=-1.0, scale=0.7, min=-1, max=1, pad_value=0.0),
+        ]
+        got = pad_and_stack(contents, offsets, params, 16, mode, "rust")
+        want = pad_and_stack(contents, offsets, params, 16, mode, "weaver")
+        assert np.array_equal(got.view(np.uint32), want.view(np.uint32)), i
+        if i % 5 == 0:  # a view keeps its buffer out of the pool
+            kept.append((got[: n // 2], want[: n // 2].copy()))
+        del got
+        gc.collect()
+    for view, want in kept:  # untouched by the later calls
+        assert np.array_equal(view.view(np.uint32), want.view(np.uint32))
