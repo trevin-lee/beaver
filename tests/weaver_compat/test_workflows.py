@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import awkward as ak
@@ -322,8 +323,13 @@ class Case:
     weaver_fails: str | None = None
     workaround: dict = dataclasses.field(default_factory=dict)
     both_fail: str | None = None  # weaver's own limit: both must fail with this same error
-    ordered: bool = True  # False: same values in any order (weaver's own order varies run to run)
+    # False: weaver's own order varies run to run, so compare the jets in any order. A training
+    # loader drops its last partial batch, so which jets land in it can differ too
+    ordered: bool = True
     nofile: int | None = None  # RLIMIT_NOFILE for both runs
+
+
+BATCH_SIZE = 64
 
 
 def base_args(fmt):
@@ -334,7 +340,7 @@ def base_args(fmt):
         "--network-config", "net.py",
         "--model-prefix", "out/net",
         "--num-epochs", "2",
-        "--batch-size", "64",
+        "--batch-size", str(BATCH_SIZE),
         "--start-lr", "1e-3",
         "--optimizer", "ranger",
         "--fetch-step", "0.5",
@@ -749,10 +755,15 @@ def assert_same_tensors(a, b, what):
 
 def same_arrays(a, b, what, ordered=True):
     assert a.fields == b.fields, what
+    if not ordered:
+        # whole rows as multisets: the same number of jets, all but less than a batch the same
+        assert len(a) == len(b), what
+        rows = [Counter(zip(*(ak.to_numpy(t[k]).tolist() for k in t.fields))) for t in (a, b)]
+        differ = sum((rows[0] - rows[1]).values())
+        assert differ < BATCH_SIZE, f"{what}: {differ} of {len(a)} jets differ"
+        return
     for k in a.fields:
         x, y = ak.to_numpy(ak.flatten(a[k], axis=None)), ak.to_numpy(ak.flatten(b[k], axis=None))
-        if not ordered:
-            x, y = np.sort(x), np.sort(y)
         np.testing.assert_array_equal(x, y, err_msg=f"{what}:{k}")
 
 
