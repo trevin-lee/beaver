@@ -4,6 +4,7 @@ pub mod expr;
 pub mod kernels;
 pub mod reader;
 pub mod root;
+pub mod rootmeta;
 
 use std::sync::{Arc, Mutex};
 
@@ -113,6 +114,7 @@ mod python {
     use crate::kernels::{pad_and_stack_into, validate, VarParams};
     use crate::reader::{self, Column};
     use crate::root;
+    use crate::rootmeta;
     use crate::{give_back, pool, take_buffer};
     use numpy::{IntoPyArray, PyArray1, PyArray3, PyReadonlyArray1};
     use pyo3::exceptions::PyValueError;
@@ -347,6 +349,69 @@ mod python {
         Ok(root_out(py, cols))
     }
 
+    type MetaSpec<'py> = (
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+        usize,
+        bool,
+        usize,
+        &'static str,
+    );
+    type TreeOut<'py> = (String, i64, Vec<(String, Option<MetaSpec<'py>>)>);
+
+    /// Branch metadata of a TTree in each of ``paths``, files parsed in parallel.
+    ///
+    /// Per file: ((tree name, entries, [(branch, spec or None)]), None), or (None, why the file
+    /// should be opened with uproot instead). A spec is ``read_root``'s plus the numpy dtype name.
+    #[pyfunction]
+    #[pyo3(signature = (paths, treename=None))]
+    fn root_tree_meta<'py>(
+        py: Python<'py>,
+        paths: Vec<String>,
+        treename: Option<String>,
+    ) -> Vec<(Option<TreeOut<'py>>, Option<String>)> {
+        use rayon::prelude::*;
+        let metas: Vec<_> = py.detach(|| {
+            pool().install(|| {
+                paths
+                    .par_iter()
+                    .map(|p| rootmeta::open_tree(p, treename.as_deref()))
+                    .collect()
+            })
+        });
+        metas
+            .into_iter()
+            .map(|m| {
+                m.map(|t| {
+                    let branches = t
+                        .branches
+                        .into_iter()
+                        .map(|b| {
+                            let spec = b.spec.map(|s| {
+                                (
+                                    s.seeks.into_pyarray(py),
+                                    s.nbytes.into_pyarray(py),
+                                    s.entries.into_pyarray(py),
+                                    s.itemsize,
+                                    s.jagged,
+                                    s.header_bytes,
+                                    s.dtype,
+                                )
+                            });
+                            (b.name, spec)
+                        })
+                        .collect();
+                    (t.name, t.entries, branches)
+                })
+            })
+            .map(|r| match r {
+                Ok(t) => (Some(t), None),
+                Err(e) => (None, Some(e)),
+            })
+            .collect()
+    }
+
     type ExprIn<'py> = (
         String,
         PyReadonlyArray1<'py, f32>,
@@ -443,6 +508,7 @@ mod python {
         m.add_function(wrap_pyfunction!(read_parquet, m)?)?;
         m.add_function(wrap_pyfunction!(read_root, m)?)?;
         m.add_function(wrap_pyfunction!(read_root_many, m)?)?;
+        m.add_function(wrap_pyfunction!(root_tree_meta, m)?)?;
         m.add_function(wrap_pyfunction!(eval_program, m)?)?;
         Ok(())
     }

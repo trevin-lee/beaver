@@ -8,6 +8,7 @@ from ._core import (
     read_parquet,
     read_root,
     read_root_many,
+    root_tree_meta,
 )
 
 __all__ = [
@@ -18,4 +19,5 @@ __all__ = [
     "read_parquet",
     "read_root",
     "read_root_many",
+    "root_tree_meta",
 ]

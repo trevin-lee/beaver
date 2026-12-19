@@ -308,3 +308,116 @@ def test_read_files_takes_one_pass_and_falls_back(monkeypatch):
     for entry in fileio._OPEN_TREES.values():
         entry[0].close()
     fileio._OPEN_TREES.clear()
+
+
+native_meta = pytest.mark.skipif(
+    not hasattr(root._native, "root_tree_meta"), reason="beaver_native.root_tree_meta not built"
+)
+
+
+def write_uproot_tree(path, compression):
+    """Flat and counted branches of every dtype in uneven baskets, including empty ones."""
+    rng = np.random.default_rng(5)
+    with uproot.recreate(path, compression=compression) as f:
+        tree = f.mktree("tree", {**{f"f_{d}": d for d in DTYPES}, "j": "var * float32"})
+        for n in [0, 9, 300, 1]:
+            counts = rng.integers(0, 5, n)
+            tree.extend(
+                {
+                    **{f"f_{d}": rng.integers(0, 100, n).astype(d) for d in DTYPES},
+                    "j": ak.unflatten(rng.normal(size=counts.sum()).astype("f4"), counts),
+                }
+            )
+    return path
+
+
+def metadata_files(tmp_path):
+    files = [DATA / f"vectors_{a}.root" for a in ALGOS]
+    for c in [uproot.ZLIB(4), uproot.LZ4(1), uproot.ZSTD(3), None]:
+        files.append(write_uproot_tree(tmp_path / f"u_{type(c).__name__}.root", c))
+    return [str(f) for f in files]
+
+
+@native_meta
+def test_native_metadata_matches_uproot(tmp_path):
+    """Entries, branch order and every branch's spec, or the lack of one, as uproot reads them."""
+    files = metadata_files(tmp_path)
+    for path, tree in zip(files, root.open_trees(files), strict=True):
+        assert tree is not None, path
+        with uproot.open(path) as f:
+            ref = f["tree"]
+            assert tree.num_entries == ref.num_entries
+            assert tree.keys() == ref.keys()
+            for name in ref.keys():
+                want, got = root.branch_spec(ref[name]), tree.specs[name]
+                assert (want is None) == (got is None), (path, name)
+                if want is not None:
+                    for a, b in zip(want[:3], got[:3], strict=True):
+                        assert np.array_equal(a, b), (path, name)
+                    assert want[3:] == got[3:], (path, name)
+        tree.close()
+
+
+@native_meta
+def test_native_tree_declines_what_uproot_must_open(tmp_path):
+    junk = tmp_path / "junk.root"
+    junk.write_bytes(b"root" + bytes(200))
+    paths = [
+        str(DATA / "vectors_lzma.root"),  # TTree object compressed with XZ
+        str(DATA / "embedded.root"),  # baskets inside the TBranch metadata
+        str(junk),
+        str(tmp_path / "missing.root"),
+        "root://host//remote.root",
+    ]
+    assert root.open_trees(paths) == [None] * len(paths)
+    assert root.open_trees([str(DATA / "vectors_zlib.root")], "nope") == [None]
+    with pytest.raises(uproot.KeyInFileError):  # the same error as before, from uproot
+        fileio._open_tree(str(DATA / "vectors_zlib.root"), "nope")
+    fileio._OPEN_TREES.clear()
+
+
+@native_meta
+def test_native_tree_opens_uproot_only_when_needed(monkeypatch):
+    monkeypatch.setenv("BEAVER_ROOT_READER", "rust")
+    fileio._OPEN_TREES.clear()
+    path = str(DATA / "vectors_zstd.root")
+    with uproot.open(path) as f:
+        ref = f["tree"]
+        want = ref.arrays(filter_name=VECTORS + FLAT + ["arr"], entry_start=30, entry_stop=150)
+        fixed = ref.arrays(filter_name=["fixed", "vf"], entry_start=30, entry_stop=150)
+        globbed = ref.keys(filter_name=["v*", "/^f/"])
+    got = fileio._read_root(path, VECTORS + FLAT + ["arr"], load_range=(0.1, 0.5))
+    tree = fileio._OPEN_TREES[(path, None)][1]
+    assert isinstance(tree, root.NativeTree) and tree._tree is None
+    same(got, want)
+    same(fileio._read_root(path, ["fixed", "vf"], load_range=(0.1, 0.5)), fixed)
+    assert tree._tree is not None  # "fixed" needs uproot
+    assert tree.keys(filter_name=["v*", "/^f/"]) == globbed
+    fileio._OPEN_TREES[(path, None)][0].close()
+    fileio._OPEN_TREES.clear()
+
+
+@native_meta
+def test_corrupt_metadata_never_crashes(tmp_path):
+    """Flipped bytes in the file header, the key list and the TTree object, and truncations: the
+    parser returns metadata or declines (and uproot takes the file), never raises or panics."""
+    src = DATA / "vectors_none.root"
+    data = src.read_bytes()
+    with uproot.open(src) as f:
+        k = f.key("tree")
+        tree_at, tree_len = k.fSeekKey, k.fNbytes
+    rng = np.random.default_rng(11)
+    paths = []
+    for i in range(300):
+        buf = bytearray(data)
+        lo, hi = [(0, 100), (len(data) - 400, len(data)), (tree_at, tree_at + tree_len)][i % 3]
+        for at in rng.integers(lo, hi, rng.integers(1, 4)):
+            buf[at] ^= 1 << int(rng.integers(0, 8))
+        paths.append(tmp_path / f"flip{i}.root")
+        paths[-1].write_bytes(bytes(buf))
+    for n in list(range(0, 400, 7)) + list(range(tree_at, tree_at + tree_len, 97)):
+        paths.append(tmp_path / f"cut{n}.root")
+        paths[-1].write_bytes(data[:n])
+    metas = root._native.root_tree_meta([str(p) for p in paths], None)
+    assert len(metas) == len(paths)
+    assert all((m is None) != (err is None) for m, err in metas)

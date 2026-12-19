@@ -5,6 +5,7 @@ import multiprocessing as mp
 import awkward as ak
 import pytest
 
+from beaver.data import root
 from beaver.utils.data import fileio
 from tests.benchmarks_data import make_jetclass_file
 
@@ -106,5 +107,8 @@ def test_kept_open_files_hold_no_arrays(root_files):
         for f in root_files:
             fileio._read_root(f, BRANCHES, load_range=(start, start + 0.25))
     for f, tree, *_ in fileio._OPEN_TREES.values():
+        if isinstance(tree, root.NativeTree):  # uproot opens it only if a branch needs it
+            assert tree.uproot().file.array_cache is None
+            continue
         assert f.file.array_cache is None
         assert tree.file.array_cache is None

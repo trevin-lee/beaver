@@ -126,7 +126,7 @@ Beaver keeps weaver's behaviour everywhere else, including its limitations:
 | `RAYON_NUM_THREADS` | | Overrides the Rust thread count everywhere. |
 | `BEAVER_ROOT_READER` | `auto` | `rust` decodes ROOT baskets in beaver-hep-native, `uproot` reads them with uproot as weaver does; `auto` uses Rust if it is installed and `BEAVER_BACKEND` is not `weaver`. Both give identical arrays. |
 | `BEAVER_KEEP_FILES_OPEN` | `1` | `0` reopens ROOT files on every fetch, as weaver does. |
-| `BEAVER_MAX_OPEN_FILES` | half the open-file limit, at most 4096 | ROOT files kept open per process. Each holds its TTree index in memory, about 1.5 MB for a JetClass file (0.2 MB more with the Rust ROOT reader's basket table), so lower this when memory is tight. |
+| `BEAVER_MAX_OPEN_FILES` | half the open-file limit, at most 4096 | ROOT files kept open per process. Each holds its TTree index in memory: about 35 KB for a JetClass file read by the Rust ROOT reader, 1.5 MB when uproot reads its metadata. Lower this when memory is tight. |
 | `BEAVER_LOADER` | `batches` | `samples` restores weaver's per-jet DataLoader, for comparison. |
 
 ## Beaver's own YAML mode

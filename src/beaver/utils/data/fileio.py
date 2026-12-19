@@ -38,6 +38,8 @@ def _read_hdf5(filepath, branches, load_range=None):
 # BEAVER_KEEP_FILES_OPEN=0 restores weaver's open-per-fetch behaviour. Same rows, same arrays.
 # beaver: on kept-open trees, plain numeric branches are decoded by beaver_native's basket reader
 # (beaver/data/root.py); BEAVER_ROOT_READER=uproot reads them with uproot as before.
+# beaver: their TTree metadata is parsed in Rust too (root.NativeTree, all files of a fetch at
+# once); uproot opens a file only when one of its branches or the file itself needs it.
 _OPEN_TREES = collections.OrderedDict()  # (path, treename) -> [file, tree, {branches: names}, {branch: Rust spec}]
 _OPEN_TREES_PID = None
 
@@ -80,18 +82,25 @@ def _find_treename(f, filepath):
     )
 
 
-def _open_tree(filepath, treename):
+def _forget_parent_trees():
     global _OPEN_TREES_PID
-    import uproot
-
     if _OPEN_TREES_PID != os.getpid():  # forked: the parent's handles are not ours to reuse
         _OPEN_TREES.clear()
         _OPEN_TREES_PID = os.getpid()
+
+
+def _open_tree(filepath, treename):
+    import uproot
+
+    _forget_parent_trees()
     key = (filepath, treename)
     entry = _OPEN_TREES.get(key)
     if entry is not None:
         _OPEN_TREES.move_to_end(key)
         return entry
+    (tree,) = _root.open_trees([filepath], treename)  # beaver: metadata parsed in Rust
+    if tree is not None:
+        return _keep_open(key, [tree, tree, {}, tree.specs])
     # no array cache: uproot's default keeps up to 100 MB of already-returned arrays per open file,
     # which weaver never sees (it closes the file) but would grow to ~100 MB x files per worker here
     f = uproot.open(filepath, array_cache=None)
@@ -100,10 +109,26 @@ def _open_tree(filepath, treename):
     except Exception:
         f.close()
         raise
-    entry = _OPEN_TREES[key] = [f, tree, {}, {}]
+    return _keep_open(key, [f, tree, {}, {}])
+
+
+def _keep_open(key, entry):
+    _OPEN_TREES[key] = entry
     while len(_OPEN_TREES) > _max_open_files():
         _OPEN_TREES.popitem(last=False)[1][0].close()
     return entry
+
+
+def _open_trees(filelist, treename):
+    """beaver: the trees of a fetch's files not open yet, their metadata parsed in one parallel
+    Rust pass (the rest are opened one by one by _open_tree, as before)."""
+    _forget_parent_trees()
+    todo = list(dict.fromkeys(f for f in filelist if (f, treename) not in _OPEN_TREES))
+    if len(todo) < 2:
+        return
+    for filepath, tree in zip(todo, _root.open_trees(todo, treename)):
+        if tree is not None:
+            _keep_open((filepath, treename), [tree, tree, {}, tree.specs])
 
 
 def _exact_branch_names(entry, branches):
@@ -141,6 +166,7 @@ def _read_root_many(filelist, branches, load_ranges, treename):
     files one by one, as weaver does (and logs the errors as weaver does)."""
     trees, specs, ranges, names = [], [], [], None
     try:
+        _open_trees(filelist, treename)
         for filepath, load_range in zip(filelist, load_ranges):
             entry = _open_tree(filepath, treename)
             n = _exact_branch_names(entry, branches)

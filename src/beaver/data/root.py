@@ -1,8 +1,11 @@
 """Read ROOT TTree branches with beaver_native's parallel basket decoder.
 
-uproot still opens the file and reads its metadata. For each branch it can, beaver passes the
-basket locations to ``beaver_native.read_root``, which reads, decompresses, byte-swaps and slices
-the baskets in parallel without the GIL, and builds the same awkward array ``tree.arrays`` returns.
+``open_trees`` parses each file's TTree and branch metadata in Rust (``NativeTree``); uproot opens
+a file only when something needs it: a branch type the decoder doesn't handle, a name pattern,
+or a file the parser declines (other class versions, subdirectories, embedded baskets...).
+For each branch it can, beaver passes the basket locations to ``beaver_native.read_root``, which
+reads, decompresses, byte-swaps and slices the baskets in parallel without the GIL, and builds the
+same awkward array ``tree.arrays`` returns.
 
 The decoder handles plain numeric branches: flat (``float``, ``int``, ``bool``...), counted C arrays
 (``float[n]``) and ``std::vector`` of a number, compressed with ZLIB, LZ4 or ZSTD, in a local file.
@@ -27,6 +30,7 @@ except ImportError:  # pragma: no cover - exercised when the extension is absent
 
 _UINT = {1: np.uint8, 2: np.uint16, 4: np.uint32, 8: np.uint64}
 _FAILED = "__beaver_rust_failed__"
+_PATTERN_CHARS = frozenset("*?[")
 
 
 def available() -> bool:
@@ -89,6 +93,78 @@ def branch_spec(branch):
     )
 
 
+def _path(tree):
+    return tree.file_path if isinstance(tree, NativeTree) else tree.file.file_path
+
+
+class NativeTree:
+    """A TTree whose metadata beaver_native read. Covers what reading needs (``num_entries``,
+    ``keys`` by exact names, a spec per branch); anything else opens the file with uproot once,
+    with no array cache, and goes to its tree."""
+
+    def __init__(self, path, name, num_entries, branches):
+        self.file_path = path
+        self.name = name
+        self.num_entries = num_entries
+        self._names = [b for b, _ in branches]
+        self.specs = {
+            b: None if s is None else (*s[:6], np.dtype(s[6])) for b, s in branches
+        }  # branch_spec's tuples, for read() / read_many()
+        self._file = self._tree = None
+
+    def uproot(self):
+        if self._tree is None:
+            import uproot
+
+            f = uproot.open(self.file_path, array_cache=None)
+            try:
+                self._tree = f[self.name]
+            except Exception:
+                f.close()
+                raise
+            self._file = f
+        return self._tree
+
+    def keys(self, filter_name=None):
+        names = [filter_name] if isinstance(filter_name, str) else filter_name
+        if names is None:
+            return list(self._names)
+        if all(
+            isinstance(n, str) and not n.startswith("/") and not _PATTERN_CHARS & set(n)
+            for n in names
+        ):
+            wanted = set(names)  # uproot's glob match on a name without wildcards: equality
+            return [n for n in self._names if n in wanted]
+        return self.uproot().keys(filter_name=filter_name)
+
+    def arrays(self, *args, **kwargs):
+        return self.uproot().arrays(*args, **kwargs)
+
+    def __getitem__(self, name):
+        return self.uproot()[name]
+
+    def close(self):
+        if self._file is not None:
+            self._file.close()
+            self._file = self._tree = None
+
+
+def open_trees(paths, treename=None):
+    """A ``NativeTree`` per path, or None where the file should be opened with uproot (not local,
+    or not something the Rust parser reads); the metadata of all files parsed in parallel."""
+    out = [None] * len(paths)
+    if not (enabled() and hasattr(_native, "root_tree_meta")):
+        return out
+    local = [i for i, p in enumerate(paths) if os.path.isfile(p)]
+    if not local:
+        return out
+    metas = _native.root_tree_meta([paths[i] for i in local], treename)
+    for i, (meta, _why) in zip(local, metas, strict=True):
+        if meta is not None:
+            out[i] = NativeTree(paths[i], *meta)
+    return out
+
+
 def _entry_range(num_entries, start, stop):
     """uproot's handling of entry_start / entry_stop: None, negative and out-of-range values."""
     start = 0 if start is None else int(start)
@@ -122,7 +198,7 @@ def read_many(trees, names, ranges, specs_list):
     jobs, kinds = [], None
     for tree, rng, specs in zip(trees, ranges, specs_list, strict=True):
         start, stop = (None, None) if rng is None else rng
-        path = tree.file.file_path
+        path = _path(tree)
         if specs.get(_FAILED) or not os.path.isfile(path):
             return None
         for name in names:
@@ -152,7 +228,7 @@ def read(tree, names, entry_start, entry_stop, specs):
     ``specs`` caches each branch's spec (or None) for this open tree, and whether the decoder
     gave up on the file.
     """
-    path = tree.file.file_path
+    path = _path(tree)
     if specs.get(_FAILED) or not os.path.isfile(path):
         return tree.arrays(names, entry_start=entry_start, entry_stop=entry_stop)
     for name in names:
