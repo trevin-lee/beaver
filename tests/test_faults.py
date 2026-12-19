@@ -59,12 +59,25 @@ loader = torch.utils.data.DataLoader(
     multiprocessing_context=o.get("start") if o["workers"] else None)
 it = iter(loader)
 n = 0
-for i, b in enumerate(it):
-    n += len(b[1]["_label_"])
-    if i == 3 and o.get("then"):
-        exec(o["then"])
-    if i + 1 >= o.get("max_batches", 10**9):
-        break
+try:
+    for i, b in enumerate(it):
+        n += len(b[1]["_label_"])
+        if i == 3 and o.get("then"):
+            exec(o["then"])
+        if i + 1 >= o.get("max_batches", 10**9):
+            break
+except Exception:
+    if not o.get("report"):
+        raise
+    # torch's SIGCHLD handler raises again whenever a worker exits after one has died: that can cut
+    # the traceback short or empty the output at interpreter exit. Report the error, then leave.
+    import traceback
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    traceback.print_exc(file=sys.stdout)
+    sys.stdout.flush()
+    for w in it._workers:
+        w.kill()
+    os._exit(1)
 print("ENTRIES", n)
 """
 
@@ -251,11 +264,13 @@ def test_file_damaged_mid_epoch(action, keep_open, workers, good, tmp_path):
 def test_killed_worker_is_reported(batched, good, tmp_path):
     kw = {"for_training": True, "fetch_step": 0.1}
     then = "os.kill(it._workers[0].pid, signal.SIGKILL)"  # what the OOM killer does
-    rc, out, _ = load(tmp_path, good["parquet"], workers=2, kw=kw, then=then, batched=batched)
+    rc, out, _ = load(
+        tmp_path, good["parquet"], workers=2, kw=kw, then=then, batched=batched, report=True
+    )
     # a hang would raise TimeoutExpired in load(). PyTorch's message depends on where the parent is
     # when the worker dies ("exited unexpectedly", "Connection reset by peer", or an EOFError
     # mid-transfer), so only the error itself is checked.
-    assert rc != 0 and "Traceback" in out, out[-3000:]
+    assert rc == 1 and "Traceback" in out and "ENTRIES" not in out, out[-3000:]
 
 
 @pytest.mark.parametrize("error", [OSError(28, "No space left on device"), KeyboardInterrupt()])
