@@ -196,6 +196,37 @@ mod python {
     );
     type RootOut<'py> = (Bound<'py, PyAny>, Option<Bound<'py, PyArray1<i64>>>);
 
+    fn root_specs(specs: &[RootSpec<'_>]) -> PyResult<Vec<root::BranchSpec>> {
+        let err = |e: numpy::AsSliceError| PyValueError::new_err(e.to_string());
+        specs
+            .iter()
+            .map(|(seeks, nbytes, entries, itemsize, jagged, header_bytes)| {
+                Ok(root::BranchSpec {
+                    seeks: seeks.as_slice().map_err(err)?.to_vec(),
+                    nbytes: nbytes.as_slice().map_err(err)?.to_vec(),
+                    entries: entries.as_slice().map_err(err)?.to_vec(),
+                    itemsize: *itemsize,
+                    jagged: *jagged,
+                    header_bytes: *header_bytes,
+                })
+            })
+            .collect()
+    }
+
+    fn root_out<'py>(py: Python<'py>, cols: Vec<root::Column>) -> Vec<RootOut<'py>> {
+        cols.into_iter()
+            .map(|c| {
+                let values = match c.values {
+                    root::Values::U8(v) => v.into_pyarray(py).into_any(),
+                    root::Values::U16(v) => v.into_pyarray(py).into_any(),
+                    root::Values::U32(v) => v.into_pyarray(py).into_any(),
+                    root::Values::U64(v) => v.into_pyarray(py).into_any(),
+                };
+                (values, c.offsets.map(|o| o.into_pyarray(py)))
+            })
+            .collect()
+    }
+
     /// Decode entries ``start..stop`` of ROOT branches, baskets in parallel.
     ///
     /// Each spec is (basket seeks, basket sizes, basket first entries + total, itemsize, jagged,
@@ -209,35 +240,37 @@ mod python {
         start: i64,
         stop: i64,
     ) -> PyResult<Vec<RootOut<'py>>> {
-        let err = |e: numpy::AsSliceError| PyValueError::new_err(e.to_string());
-        let specs: Vec<root::BranchSpec> = specs
+        let specs = root_specs(&specs)?;
+        let cols = py
+            .detach(|| pool().install(|| root::read(&path, specs, start, stop)))
+            .map_err(PyValueError::new_err)?;
+        Ok(root_out(py, cols))
+    }
+
+    /// ``read_root`` over several files at once, concatenated per branch in file order.
+    ///
+    /// Each job is (path, specs, start, stop); every job lists the same branches with the same
+    /// types. All files' baskets are decoded in parallel.
+    #[pyfunction]
+    fn read_root_many<'py>(
+        py: Python<'py>,
+        jobs: Vec<(String, Vec<RootSpec<'py>>, i64, i64)>,
+    ) -> PyResult<Vec<RootOut<'py>>> {
+        let jobs: Vec<root::Job> = jobs
             .iter()
-            .map(|(seeks, nbytes, entries, itemsize, jagged, header_bytes)| {
-                Ok(root::BranchSpec {
-                    seeks: seeks.as_slice().map_err(err)?.to_vec(),
-                    nbytes: nbytes.as_slice().map_err(err)?.to_vec(),
-                    entries: entries.as_slice().map_err(err)?.to_vec(),
-                    itemsize: *itemsize,
-                    jagged: *jagged,
-                    header_bytes: *header_bytes,
+            .map(|(path, specs, start, stop)| {
+                Ok(root::Job {
+                    path: path.clone(),
+                    specs: root_specs(specs)?,
+                    start: *start,
+                    stop: *stop,
                 })
             })
             .collect::<PyResult<_>>()?;
         let cols = py
-            .detach(|| pool().install(|| root::read(&path, &specs, start, stop)))
+            .detach(|| pool().install(|| root::read_many(&jobs)))
             .map_err(PyValueError::new_err)?;
-        Ok(cols
-            .into_iter()
-            .map(|c| {
-                let values = match c.values {
-                    root::Values::U8(v) => v.into_pyarray(py).into_any(),
-                    root::Values::U16(v) => v.into_pyarray(py).into_any(),
-                    root::Values::U32(v) => v.into_pyarray(py).into_any(),
-                    root::Values::U64(v) => v.into_pyarray(py).into_any(),
-                };
-                (values, c.offsets.map(|o| o.into_pyarray(py)))
-            })
-            .collect())
+        Ok(root_out(py, cols))
     }
 
     type ExprIn<'py> = (
@@ -335,6 +368,7 @@ mod python {
         m.add_function(wrap_pyfunction!(parquet_num_rows, m)?)?;
         m.add_function(wrap_pyfunction!(read_parquet, m)?)?;
         m.add_function(wrap_pyfunction!(read_root, m)?)?;
+        m.add_function(wrap_pyfunction!(read_root_many, m)?)?;
         m.add_function(wrap_pyfunction!(eval_program, m)?)?;
         Ok(())
     }

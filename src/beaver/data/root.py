@@ -102,6 +102,50 @@ def _entry_range(num_entries, start, stop):
     return start, stop
 
 
+def _record(names, cols, specs, length):
+    contents = []
+    for name, (values, offsets) in zip(names, cols, strict=True):
+        content = ak.contents.NumpyArray(values.view(specs[name][6]))
+        if offsets is not None:
+            content = ak.contents.ListOffsetArray(ak.index.Index64(offsets), content)
+        contents.append(content)
+    return ak.contents.RecordArray(contents, list(names), length=length)
+
+
+def read_many(trees, names, ranges, specs_list):
+    """``ak.concatenate([tree.arrays(names, entry_start=a, entry_stop=b) ...])`` over several
+    open trees, all baskets of all files decoded in one parallel pass.
+
+    Returns None, having read nothing, unless every branch of every file can be decoded in Rust
+    and has the same type in every file; the caller then reads the files one by one.
+    """
+    jobs, kinds = [], None
+    for tree, rng, specs in zip(trees, ranges, specs_list, strict=True):
+        start, stop = (None, None) if rng is None else rng
+        path = tree.file.file_path
+        if specs.get(_FAILED) or not os.path.isfile(path):
+            return None
+        for name in names:
+            if name not in specs:
+                specs[name] = branch_spec(tree[name])
+        mine = [specs[n] for n in names]
+        if any(s is None for s in mine):
+            return None
+        k = [(s[3], s[4], s[6]) for s in mine]
+        if kinds is None:
+            kinds = k
+        elif k != kinds:
+            return None
+        start, stop = _entry_range(tree.num_entries, start, stop)
+        jobs.append((path, [s[:6] for s in mine], start, stop))
+    try:
+        cols = _native.read_root_many(jobs)
+    except ValueError:
+        return None  # reading the files one by one finds the bad one and leaves it to uproot
+    length = sum(stop - start for _, _, start, stop in jobs)
+    return ak.Array(_record(names, cols, specs_list[0], length))
+
+
 def read(tree, names, entry_start, entry_stop, specs):
     """``tree.arrays(names, entry_start=..., entry_stop=...)``, decoding what it can in Rust.
 
@@ -124,12 +168,7 @@ def read(tree, names, entry_start, entry_stop, specs):
         specs[_FAILED] = True  # uproot will raise if the file is really broken
         return tree.arrays(names, entry_start=entry_start, entry_stop=entry_stop)
 
-    contents = {}
-    for name, (values, offsets) in zip(native, cols, strict=True):
-        content = ak.contents.NumpyArray(values.view(specs[name][6]))
-        if offsets is not None:
-            content = ak.contents.ListOffsetArray(ak.index.Index64(offsets), content)
-        contents[name] = content
+    contents = dict(zip(native, _record(native, cols, specs, stop - start).contents, strict=True))
     rest = [n for n in names if specs[n] is None]
     if rest:
         other = tree.arrays(rest, entry_start=start, entry_stop=stop)

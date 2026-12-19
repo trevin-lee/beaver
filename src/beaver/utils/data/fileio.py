@@ -135,6 +135,32 @@ def _read_root(filepath, branches, load_range=None, treename=None, branch_magic=
     return _read_root_reopen(filepath, branches, load_range, treename, branch_magic)
 
 
+def _read_root_many(filelist, branches, load_ranges, treename):
+    """beaver: all files of a fetch decoded in one Rust call and returned joined, which skips
+    concatenating one array per file. None when that path doesn't apply; the caller then reads the
+    files one by one, as weaver does (and logs the errors as weaver does)."""
+    trees, specs, ranges, names = [], [], [], None
+    try:
+        for filepath, load_range in zip(filelist, load_ranges):
+            entry = _open_tree(filepath, treename)
+            n = _exact_branch_names(entry, branches)
+            if n is None or not n or (names is not None and n != names):
+                return None
+            names = n
+            tree = entry[1]
+            if load_range is not None:
+                start = math.trunc(load_range[0] * tree.num_entries)
+                stop = max(start + 1, math.trunc(load_range[1] * tree.num_entries))
+            else:
+                start, stop = None, None
+            trees.append(tree)
+            specs.append(entry[3])
+            ranges.append((start, stop))
+    except Exception:
+        return None
+    return _root.read_many(trees, names, ranges, specs)
+
+
 def _read_root_reopen(filepath, branches, load_range=None, treename=None, branch_magic=None):
     import uproot
 
@@ -253,6 +279,24 @@ def _read_files(
         else:
             load_ranges = (load_ranges,) * len(filelist)
     assert all(r is None or (len(r) == 2 and 0 <= r[0] < r[1] <= 1) for r in load_ranges)
+
+    # beaver: a fetch of kept-open ROOT files is decoded in one parallel pass when it can be
+    if (
+        filelist
+        and file_magic is None
+        and kwargs.get("branch_magic") is None
+        and not show_progressbar
+        and _keep_files_open()
+        and _root.enabled()
+        and all(os.path.splitext(f)[1] == ".root" for f in filelist)
+    ):
+        joined = _read_root_many(filelist, branches, load_ranges, kwargs.get("treename"))
+        if joined is not None:
+            if len(joined) == 0:
+                raise RuntimeError(
+                    f"Zero entries loaded when reading files {filelist} with `load_ranges`={load_ranges}."
+                )
+            return joined
 
     for filepath, load_range in zip(iterable, load_ranges):
         if load_range is not None and load_range[0] >= load_range[1]:

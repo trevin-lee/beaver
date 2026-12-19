@@ -281,41 +281,88 @@ fn check(spec: &BranchSpec) -> Result<()> {
     Ok(())
 }
 
+/// One file's part of a read: its path, its branches' specs, and the entries to take.
+pub struct Job {
+    pub path: String,
+    pub specs: Vec<BranchSpec>,
+    pub start: i64,
+    pub stop: i64,
+}
+
 /// Decode entries `start..stop` of each branch in `path`.
-pub fn read(path: &str, specs: &[BranchSpec], start: i64, stop: i64) -> Result<Vec<Column>> {
-    for s in specs {
-        check(s)?;
-        if *s.entries.last().unwrap() < stop {
-            return Err("branch has fewer entries than requested".into());
+pub fn read(path: &str, specs: Vec<BranchSpec>, start: i64, stop: i64) -> Result<Vec<Column>> {
+    read_many(&[Job {
+        path: path.to_string(),
+        specs,
+        start,
+        stop,
+    }])
+}
+
+/// Decode several files' entries and concatenate them per branch, in job order, as if each file
+/// were read alone and the results joined. Every job lists the same branches, in the same order,
+/// with the same item size and layout. All baskets of all files are decoded in parallel.
+pub fn read_many(jobs: &[Job]) -> Result<Vec<Column>> {
+    let Some(first) = jobs.first() else {
+        return Ok(Vec::new());
+    };
+    let nb = first.specs.len();
+    for j in jobs {
+        if j.specs.len() != nb {
+            return Err("files list different numbers of branches".into());
+        }
+        if j.start < 0 || j.stop < j.start {
+            return Err(format!(
+                "{}: bad entry range {}..{}",
+                j.path, j.start, j.stop
+            ));
+        }
+        for (s, f) in j.specs.iter().zip(&first.specs) {
+            check(s).map_err(|e| format!("{}: {e}", j.path))?;
+            if s.itemsize != f.itemsize || s.jagged != f.jagged {
+                return Err("a branch has a different type in different files".into());
+            }
+            if *s.entries.last().unwrap() < j.stop {
+                return Err(format!(
+                    "{}: branch has fewer entries than requested",
+                    j.path
+                ));
+            }
         }
     }
-    if start < 0 || stop < start {
-        return Err(format!("bad entry range {start}..{stop}"));
-    }
-    let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let files: Vec<File> = jobs
+        .iter()
+        .map(|j| File::open(&j.path).map_err(|e| format!("{}: {e}", j.path)))
+        .collect::<Result<_>>()?;
 
-    // one task per (branch, basket) overlapping the range, in output order
+    // one task per (branch, file, basket) overlapping the file's range, in output order
     let mut tasks = Vec::new();
-    for (b, s) in specs.iter().enumerate() {
-        for k in 0..s.seeks.len() {
-            let (bs, be) = (s.entries[k], s.entries[k + 1]);
-            if be <= start || bs >= stop {
-                continue;
+    for b in 0..nb {
+        for (f, j) in jobs.iter().enumerate() {
+            let s = &j.specs[b];
+            for k in 0..s.seeks.len() {
+                let (bs, be) = (s.entries[k], s.entries[k + 1]);
+                if be <= j.start || bs >= j.stop {
+                    continue;
+                }
+                let lo = (j.start.max(bs) - bs) as usize;
+                let hi = (j.stop.min(be) - bs) as usize;
+                tasks.push((b, f, k, lo, hi));
             }
-            let lo = (start.max(bs) - bs) as usize;
-            let hi = (stop.min(be) - bs) as usize;
-            tasks.push((b, k, lo, hi));
         }
     }
     let pieces: Vec<Piece> = tasks
         .par_iter()
-        .map(|&(b, k, lo, hi)| decode(&f, &specs[b], k, lo, hi))
-        .collect::<Result<_>>()
-        .map_err(|e| format!("{path}: {e}"))?;
+        .map(|&(b, f, k, lo, hi)| {
+            decode(&files[f], &jobs[f].specs[b], k, lo, hi)
+                .map_err(|e| format!("{}: {e}", jobs[f].path))
+        })
+        .collect::<Result<_>>()?;
 
-    let mut out = Vec::with_capacity(specs.len());
+    let rows: i64 = jobs.iter().map(|j| j.stop - j.start).sum();
+    let mut out = Vec::with_capacity(nb);
     let mut at = 0usize;
-    for (b, s) in specs.iter().enumerate() {
+    for (b, s) in first.specs.iter().enumerate() {
         let n = tasks[at..].iter().take_while(|t| t.0 == b).count();
         let mine = &pieces[at..at + n];
         at += n;
@@ -326,7 +373,7 @@ pub fn read(path: &str, specs: &[BranchSpec], start: i64, stop: i64) -> Result<V
             _ => Values::U64(typed::<u64>(mine, 8)),
         };
         let offsets = s.jagged.then(|| {
-            let mut o = Vec::with_capacity((stop - start) as usize + 1);
+            let mut o = Vec::with_capacity(rows as usize + 1);
             o.push(0i64);
             let mut acc = 0i64;
             for p in mine {

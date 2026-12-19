@@ -238,3 +238,73 @@ def test_bit_flips_raise_or_match_uproot(tmp_path, algo):
             else:
                 assert got is not None
                 same(got, want)
+
+
+def concat_uproot(paths, names, ranges):
+    parts = []
+    for p, r in zip(paths, ranges, strict=True):
+        with uproot.open(p) as f:
+            parts.append(uproot_read(f["tree"], names, r))
+    return ak.concatenate(parts)
+
+
+def test_read_many_joins_files_like_concatenate():
+    paths = [DATA / f"vectors_{a}.root" for a in ["zlib", "lz4", "zstd", "none", "lz4"]]
+    names = [n for n in ALL if n != "fixed"]
+    for ranges in [
+        [None] * 5,
+        [(0, 10), (290, 300), (5, 5), (100, 220), (0, 1)],
+        [(13, 77), None, (0, 300), (299, 300), (40, 41)],
+    ]:
+        files = [uproot.open(p) for p in paths]
+        try:
+            got = root.read_many([f["tree"] for f in files], names, ranges, [{} for _ in files])
+        finally:
+            for f in files:
+                f.close()
+        same(got, concat_uproot(paths, names, ranges))
+
+
+def test_read_many_declines_what_it_cannot_decode(tmp_path):
+    def attempt(paths, names):
+        files = [uproot.open(p) for p in paths]
+        try:
+            trees = [f["tree"] for f in files]
+            return root.read_many(trees, names, [None] * len(trees), [{} for _ in trees])
+        finally:
+            for f in files:
+                f.close()
+
+    lz4, lzma = DATA / "vectors_lz4.root", DATA / "vectors_lzma.root"
+    assert attempt([lz4, lz4], ["vf", "fixed"]) is None  # a branch uproot must read
+    assert attempt([lz4, lzma], ["vf", "o"]) is None  # a file Rust can't decompress
+    assert attempt([lz4, DATA / "embedded.root"], ["vf"]) is None
+    other = tmp_path / "other.root"  # "vf" as std::vector<double> in one file: a different type
+    with uproot.recreate(other) as f:
+        f.mktree("tree", {"vf": "var * float64"})
+        f["tree"].extend({"vf": ak.Array([[1.0, 2.0], [3.0]])})
+    assert attempt([lz4, other], ["vf"]) is None
+
+
+def test_read_files_takes_one_pass_and_falls_back(monkeypatch):
+    calls = []
+    real = root._native.read_root_many
+
+    def spy(jobs):
+        calls.append(len(jobs))
+        return real(jobs)
+
+    monkeypatch.setattr(root._native, "read_root_many", spy, raising=False)
+    monkeypatch.setenv("BEAVER_ROOT_READER", "rust")
+    names = ["vf", "vi", "o", "arr"]
+    paths = [str(DATA / f"vectors_{a}.root") for a in ["zlib", "lz4", "zstd"]]
+    for files in [paths, paths + [str(DATA / "vectors_lzma.root")]]:
+        fileio._OPEN_TREES.clear()
+        calls.clear()
+        got = fileio._read_files(files, names, (0.1, 0.6))
+        want = concat_uproot(files, names, [(30, 180)] * len(files))
+        same(got, want)
+        assert calls == [len(files)]  # one call for the whole fetch (it fails over to per-file)
+    for entry in fileio._OPEN_TREES.values():
+        entry[0].close()
+    fileio._OPEN_TREES.clear()
