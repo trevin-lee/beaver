@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "beaver-hep-native"
-version = "0.1.1"
+version = "0.2.0"
 description = "Parallel Rust kernels for beaver (ROOT basket decoding, fused standardize/pad/stack)"
 readme = "README.md"
 authors = [{ name = "Trevin Lee", email = "trl008@ucsd.edu" }]

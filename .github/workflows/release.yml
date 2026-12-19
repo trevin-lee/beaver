@@ -25,6 +25,7 @@ jobs:
           for f in native/pyproject.toml native/Cargo.toml; do
             [ "$(grep -m1 '^version' $f | cut -d'"' -f2)" = "$v" ] || { echo "$f is not $v"; exit 1; }
           done
+          grep -q "^__version__ = \"$v\"" src/beaver/__init__.py || { echo "beaver.__version__ is not $v"; exit 1; }
           if [ "${{ inputs.index }}" = pypi ]; then
             [ "$GITHUB_REF" = "refs/tags/v$v" ] || { echo "publish to PyPI from the tag v$v, not $GITHUB_REF"; exit 1; }
           fi

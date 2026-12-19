@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "beaver-hep"
-version = "0.1.1"
+version = "0.2.0"
 description = "Drop-in replacement for weaver-core, the HEP ML training framework"
 readme = "README.md"
 license = "MIT"
@@ -53,7 +53,7 @@ dependencies = [
 [project.optional-dependencies]
 clearml = ["clearml>=1.14"]
 mlflow = ["mlflow>=2.10"]
-native = ["beaver-hep-native"]
+native = ["beaver-hep-native>=0.2.0"]  # the Rust ROOT reader
 onnx = ["onnx>=1.15", "onnxruntime>=1.17"]
 hdf5 = ["h5py>=3.8"]
 dev = [
